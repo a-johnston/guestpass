@@ -75,11 +75,13 @@ export function readKv() {
 }
 
 /** Creates (or replaces) the frame for `id`. The caller attaches the iframe to the DOM. */
-export function createFrame(id, html, { onResize, title } = {}) {
+export function createFrame(id, html, { onResize, title, draft = false } = {}) {
   removeFrame(id);
   const iframe = document.createElement('iframe');
-  iframe.setAttribute('sandbox', SANDBOX);
-  iframe.setAttribute('allow', 'fullscreen; clipboard-write');
+  // A hidden draft still runs scripts, but shouldn't open dialogs, downloads, or new windows.
+  iframe.setAttribute('sandbox', draft ? 'allow-scripts' : SANDBOX);
+  if (draft) iframe.tabIndex = -1;
+  else iframe.setAttribute('allow', 'fullscreen; clipboard-write');
   iframe.setAttribute('referrerpolicy', 'no-referrer');
   iframe.title = title || id;
   iframe.srcdoc = buildSrcdoc(html, { kv: kvStore });

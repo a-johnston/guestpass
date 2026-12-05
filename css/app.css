@@ -91,7 +91,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .small { font-size: 12px; }
 
 #app { display: flex; height: 100dvh; }
-#chat-col { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+#chat-col { position: relative; flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 
 #topbar {
   position: relative;
@@ -233,8 +233,13 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .widget-title { flex: 1; text-align: left; padding: 0; cursor: inherit; }
 .widget.collapsed figcaption { border-bottom-color: transparent; }
 .widget.collapsed .widget-body { height: 0; overflow: hidden; }
-.widget iframe, .pane-view iframe { display: block; width: 100%; border: 0; background: #fff; }
+.widget iframe, .pane-view iframe, #widget-drafts iframe { display: block; width: 100%; border: 0; background: #fff; }
 .widget iframe { transition: height .15s; }
+/* Keep an inline-sized layout for screenshots, but no paint, scroll space or interaction. */
+#widget-drafts {
+  position: absolute; inset: 0 calc(var(--gutter) + 1px) auto;
+  height: 0; overflow: clip; opacity: 0; pointer-events: none;
+}
 
 #queue, .attachments, #composer { padding-inline: var(--gutter); }
 

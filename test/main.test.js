@@ -15,27 +15,99 @@ globalThis.window ??= { addEventListener() {} };
 const tools = await import('../js/tools.js');
 const source = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace(/\ninit\(\);\s*$/, '');
 const reply = (extra = {}) => ({ content: 'done', reasoning: '', toolCalls: [], usage: { total_tokens: 700 }, finishReason: 'stop', stored: false, ...extra });
-const node = () => ({ hidden: false, dataset: {}, setAttribute() {}, remove() {}, append() {}, classList: { contains: () => false } });
+const node = () => ({
+  hidden: false, dataset: {}, style: {}, children: [],
+  setAttribute() {}, querySelector: () => node(), addEventListener() {},
+  classList: { contains: () => false, toggle() {} },
+  remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); },
+  append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
+});
 function app(responses = [], onTool = null) {
-  const requests = [], notices = [], executed = [];
+  const requests = [], notices = [], executed = [], views = [], frames = new Map();
+  const removeFrame = (id) => { frames.get(id)?.iframe.remove(); frames.delete(id); };
   let compactionRuns = 0;
   const context = vm.createContext({
     ...content, ...compaction, ...items, ...tools, runRecall, buildResponsesBody, fallbackFor, chainRecovery, connectionLabel, capabilitiesFrom, effortLabel,
     compactHistory: (...args) => { compactionRuns++; return compaction.compactHistory(...args); },
-    document: { getElementById: node }, createPaneManager: () => ({}), structuredClone, AbortController, performance,
+    document: { getElementById: node, createElement: node }, createPaneManager: () => ({ has: () => false, ids: () => [] }),
+    createFrame: (id, html, options) => { removeFrame(id); const iframe = node(); frames.set(id, { iframe, html, options }); return iframe; },
+    getFrame: (id) => frames.get(id), removeFrame, structuredClone, AbortController, performance,
     streamChat: async (req) => { requests.push(structuredClone(req.body)); const next = responses.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? await next() : next || reply(); },
-    runTool: async (name, args, ui) => { executed.push(name); if (onTool) await onTool(name, args, executed.length); return name === 'recall' ? ui.recall(JSON.parse(args)) : 'ran'; },
-    notices,
+    runTool: async (name, args, ui) => { executed.push(name); if (onTool) await onTool(name, args, executed.length, ui); return name === 'recall' ? ui.recall(JSON.parse(args)) : 'ran'; },
+    notices, views, node,
   });
   vm.runInContext(source + `
     setBusy = () => {}; followScroll = () => {}; addUserMessage = () => {};
     notice = (text) => { notices.push(text); return { append() {} }; };
-    createAssistantView = () => ({ update() {}, remove() {}, finish() {}, thinkingMs() { return 0; }, addToolCall() { return { done() {} }; }, fail(e) { throw e; } });
+    createAssistantView = () => {
+      const view = { extras: node(), update() {}, remove() {}, finish(p) { this.text = p.content; }, thinkingMs() { return 0; }, addToolCall() { return { done() {} }; }, fail(e) { throw e; } };
+      views.push(view);
+      return view;
+    };
     globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, selectModel, el };
   `, context);
-  return { ...context.app, requests, notices, executed, get compactionRuns() { return compactionRuns; } };
+  return { ...context.app, requests, notices, executed, views, frames, get compactionRuns() { return compactionRuns; } };
 }
 const history = () => [{ role: 'user', content: 'go' }, ...Array.from({ length: 10 }, () => ({ role: 'assistant', content: '', reasoning: 'First. ' + 'x'.repeat(3900) + '. Last.' }))];
+
+const widget = { id: 'demo', title: 'Demo', html: '<p>draft</p>' };
+const withTool = (name, args) => reply({ content: '', toolCalls: [{ id: name, type: 'function', function: { name, arguments: JSON.stringify(args) } }] });
+
+function draftTool(name, raw, n, ui) {
+  const args = JSON.parse(raw);
+  if (name === 'inline') ui.drafts.render(args);
+  if (name === 'edit') ui.rerender(args.id, args.new);
+  if (name === 'publish') ui.drafts.publish(args.id);
+  if (name === 'close') ui.drafts.remove(args.id);
+}
+
+test('a draft stays outside the transcript through edits and appears only with the completed final reply', async () => {
+  const pages = [];
+  const a = app([
+    withTool('inline', widget), withTool('edit', { id: widget.id, new: '<p>finished</p>' }), withTool('publish', widget),
+    () => {
+      assert.equal(a.state.inline.size, 0);
+      assert.equal(a.el.draftHost.children.length, 1);
+      assert.ok(a.views.every((v) => v.extras.children.length === 0));
+      assert.equal(a.frames.get(widget.id).options.draft, true);
+      return reply({ content: 'Here it is.' });
+    },
+  ], (name, raw, n, ui) => {
+    draftTool(name, raw, n, ui);
+    pages.push([ui.canRerender(widget.id), ui.listPages()[0]?.kind]);
+  });
+  a.pushUser('Make a widget');
+  await a.runTurn();
+  assert.deepEqual(pages, [[true, 'draft'], [true, 'draft'], [true, 'draft']]);
+  assert.equal(a.state.drafts.size, 0);
+  assert.equal(a.el.draftHost.children.length, 0);
+  assert.equal(a.frames.get(widget.id).html, '<p>finished</p>');
+  assert.equal(a.frames.get(widget.id).options.draft, false);
+  assert.equal(a.views.at(-1).text, 'Here it is.');
+  assert.equal(a.views.at(-1).extras.children[0], a.state.inline.get(widget.id).card);
+});
+
+test('unfinished replies and invalidated publications never show a draft', async () => {
+  for (const interruption of ['stop', 'length', 'edit', 'close', 'queue']) {
+    const a = app([
+      withTool('inline', widget), withTool('publish', widget),
+      interruption === 'edit' ? withTool('edit', { id: widget.id, new: '<p>unreviewed</p>' })
+        : interruption === 'close' ? withTool('close', widget)
+        : () => {
+          if (interruption === 'stop') a.state.stopRequested = true;
+          if (interruption === 'queue') a.state.queue.push({ text: 'Actually, wait.', el: node(), parts: [] });
+          return interruption === 'length' ? reply({ finishReason: 'length', usage: null }) : reply();
+        },
+    ], draftTool);
+    a.pushUser('Make a widget');
+    await a.runTurn();
+    assert.equal(a.state.inline.size, 0, interruption);
+    assert.equal(a.state.drafts.has(widget.id), interruption !== 'close', interruption);
+    assert.equal(a.frames.has(widget.id), interruption !== 'close', interruption);
+    await a.runTurn();
+    assert.equal(a.state.inline.size, 0, 'an unrelated later reply does not revive the publication');
+  }
+});
 
 test('sendable history only grows between frozen compactions', () => {
   const a = app(); a.state.messages = history();

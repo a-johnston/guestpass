@@ -66,12 +66,14 @@ const state = {
   queue: [],
   /** Inline widgets by id, so re-rendering an id replaces the old one. @type {Map<string, {card:HTMLElement, chip:{note:Function}|null}>} */
   inline: new Map(),
+  drafts: new Map(), // hidden widgets by id, kept available across turns
   /** Panes the user opened from a widget (⧉), by widget id: they follow its new source. @type {Map<string, string>} */
   mirrors: new Map(),
 };
 
 const el = {
   messages: $('messages'),
+  draftHost: $('widget-drafts'),
   empty: $('empty'),
   prompt: $('prompt'),
   send: $('send-btn'),
@@ -720,10 +722,13 @@ async function runTurn() {
   state.stopRequested = false;
   let rounds = 0;
   let continuedAtLimit = false; // one recovery per run prevents a no-progress retry loop
+  // Only present the versions explicitly approved in this run, after a complete final reply.
+  const publications = new Map();
   try {
     for (;;) {
       const queued = takeQueue();
       if (queued.length) {
+        publications.clear();
         queued.forEach((q) => pushUser(q.text, q.parts));
         rounds = 0;
       }
@@ -783,7 +788,7 @@ async function runTurn() {
           if (kept.content || kept.reasoning) view.finish(kept, { stopped: true });
           else view.remove();
           if (kept.content) state.messages.push(withThinking({ role: 'assistant', content: kept.content }, kept.reasoning, view));
-          if (state.interrupt && !state.stopRequested) continue;
+          if (state.interrupt && !state.stopRequested) { publications.clear(); continue; }
           return;
         }
         // Retried silently on another path: chat completions, or the full history.
@@ -862,7 +867,13 @@ async function runTurn() {
               remove: (id) => removeInlineWidget(id, 'removed'),
               expand: (id) => { const e = state.inline.get(id); if (e) setWidgetCollapsed(e.card, false); },
             },
-            canRerender: (id) => state.inline.has(id) || panes.has(id),
+            drafts: {
+              has: (id) => state.drafts.has(id),
+              render: renderDraft,
+              remove: removeDraft,
+              publish: (id) => publications.set(id, state.drafts.get(id)),
+            },
+            canRerender: (id) => state.inline.has(id) || state.drafts.has(id) || panes.has(id),
             rerender: rerenderPage,
             mirrorOf,
             listPages,
@@ -901,6 +912,13 @@ async function runTurn() {
       }
       if (!result.toolCalls.length) {
         if (state.queue.length) continue;
+        if (result.finishReason === 'stop') {
+          for (const [id, draft] of publications) {
+            if (state.drafts.get(id) !== draft) continue; // edited, replaced or discarded since publish
+            removeDraft(id);
+            mountInlineWidget(view, null, draft);
+          }
+        }
         return;
       }
     }
@@ -918,6 +936,15 @@ async function runTurn() {
   }
 }
 
+function renderDraft(widget) {
+  el.draftHost.append(widgetFrame(widget, { draft: true }));
+  state.drafts.set(widget.id, widget);
+}
+
+function removeDraft(id) {
+  if (state.drafts.delete(id)) removeFrame(id);
+}
+
 function mountInlineWidget(view, chip, widget) {
   if (state.inline.has(widget.id)) removeInlineWidget(widget.id, 'replaced');
   const card = widgetCard(widget);
@@ -929,6 +956,7 @@ function mountInlineWidget(view, chip, widget) {
 
 /** The open pane mirroring widget `id`, if any. */
 function mirrorOf(id) {
+  if (state.drafts.has(id)) return null;
   const pane = state.mirrors.get(id);
   if (pane && panes.has(pane)) return pane;
   state.mirrors.delete(id);
@@ -941,12 +969,13 @@ function updateMirror(id, { title, html }) {
   if (pane) panes.update(pane, title || id, html);
 }
 
-/** Open pages for read() without an id: widgets, then panes, with their current size. */
+/** Open pages for read() without an id, with their current source size. */
 function listPages() {
   const lines = (id) => (getFrame(id)?.html || '').split('\n').length;
   const mirrored = new Map([...state.mirrors.keys()].map((w) => [mirrorOf(w), w]));
   return [
     ...[...state.inline].map(([id, e]) => ({ id, kind: 'inline', title: e.widget?.title || '', lines: lines(id) })),
+    ...[...state.drafts].map(([id, w]) => ({ id, kind: 'draft', title: w.title || '', lines: lines(id) })),
     ...panes.ids().map((id) => ({ id, kind: 'pane', title: panes.titleOf(id) || '', lines: lines(id), mirrorOf: mirrored.get(id) ?? null })),
   ];
 }
@@ -960,6 +989,8 @@ function rerenderPage(id, html) {
     entry.card.replaceWith(card);
     entry.card = card;
     updateMirror(id, entry.widget);
+  } else if (state.drafts.has(id)) {
+    renderDraft({ ...state.drafts.get(id), html });
   } else if (panes.has(id)) {
     panes.open(id, panes.titleOf(id), html);
   }
@@ -1098,8 +1129,13 @@ function decorateCode(pre, code, { lang, runnable }, host) {
     head.append(b);
   };
   if (runnable) {
-    button('▶ Run', () => host.append(widgetCard({ id: `code-${++codeRunCounter}`, title: 'Code preview', html: code })));
-    button('⧉ Open in pane', () => { const id = `code-${++codeRunCounter}`; panes.open(id, `Preview ${codeRunCounter}`, code); });
+    const nextId = () => {
+      let id = `code-${++codeRunCounter}`;
+      while (getFrame(id)) id = `code-${++codeRunCounter}`;
+      return id;
+    };
+    button('▶ Run', () => host.append(widgetCard({ id: nextId(), title: 'Code preview', html: code })));
+    button('⧉ Open in pane', () => { const id = nextId(); panes.open(id, `Preview ${codeRunCounter}`, code); });
   }
   button('Copy', async (b) => flash(b, (await copyText(code)) ? 'Copied' : 'Copy failed'));
   pre.replaceWith(card);
@@ -1192,7 +1228,8 @@ function createAssistantView() {
       let args = {};
       try { args = JSON.parse(call.function.arguments || '{}'); } catch {}
       const status = h('span', 'tool-status', 'running…');
-      sum.append(h('span', 'tool-name', call.function.name), h('span', 'tool-target', args.title || args.id || ''), status);
+      const name = call.function.name === 'inline' && args?.draft === true ? 'inline (draft)' : call.function.name;
+      sum.append(h('span', 'tool-name', name), h('span', 'tool-target', args?.title || args?.id || ''), status);
       const argPre = h('pre', 'tool-args', truncate(call.function.arguments, 4000));
       const outPre = h('pre', 'tool-output');
       d.append(sum, argPre, outPre);
@@ -1235,6 +1272,15 @@ function createAssistantView() {
 /** A frame's height before the page reports one; a page that fills its window keeps it. */
 const WIDGET_START_PX = 480;
 
+function widgetFrame({ id, title, html }, { draft = false } = {}) {
+  const frame = createFrame(id, html, {
+    draft, title: title || id,
+    onResize: (px) => { frame.style.height = `${Math.max(px, 40)}px`; },
+  });
+  frame.style.height = `${WIDGET_START_PX}px`;
+  return frame;
+}
+
 /**
  * An inline widget: a title bar that collapses it on click, over a frame sized to its page's
  * content. Collapsing shrinks a wrapper, not the frame, so the page keeps its viewport and never
@@ -1248,21 +1294,24 @@ function widgetCard({ id, title, html, collapsed = false }) {
   const pop = h('button', 'icon-btn', '⧉');
   pop.type = 'button';
   pop.title = 'Open in side pane';
+  let companion;
   pop.addEventListener('click', (e) => {
     e.stopPropagation();
-    panes.open(`${id}-pane`, title || id, html);
+    const live = state.inline.get(id)?.card === fig;
+    let paneId = live ? mirrorOf(id) : companion;
+    if (!panes.has(paneId)) {
+      paneId = `${id}-pane`;
+      for (let n = 2; getFrame(paneId); n++) paneId = `${id}-pane-${n}`;
+    }
+    panes.open(paneId, title || id, html);
     // A model's widget: the pane follows its later renders, edits and patches (Run previews don't change).
-    if (state.inline.get(id)?.card === fig) state.mirrors.set(id, `${id}-pane`);
+    if (live) state.mirrors.set(id, paneId);
+    else companion = paneId;
   });
   cap.append(label, pop);
   cap.addEventListener('click', () => setWidgetCollapsed(fig, !fig.classList.contains('collapsed')));
-  const frame = createFrame(id, html, {
-    title: title || id,
-    onResize: (px) => { frame.style.height = `${Math.max(px, 40)}px`; },
-  });
-  frame.style.height = `${WIDGET_START_PX}px`;
   const body = h('div', 'widget-body');
-  body.append(frame);
+  body.append(widgetFrame({ id, title, html }));
   fig.append(cap, body);
   setWidgetCollapsed(fig, collapsed);
   return fig;

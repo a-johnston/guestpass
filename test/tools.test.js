@@ -42,6 +42,34 @@ test('inline requires an id and no longer takes a height', () => {
   assert.equal(inlineDef.parameters.properties.height, undefined);
 });
 
+test('draft mode renders hidden, cannot be exposed by a normal render, and can be queued or discarded', async () => {
+  const ops = [], drafts = new Map(), live = new Map();
+  const ui = {
+    drafts: {
+      has: (id) => drafts.has(id), render: (w) => drafts.set(w.id, w), remove: (id) => drafts.delete(id),
+      publish: (id) => ops.push(id),
+    },
+    inline: { has: (id) => live.has(id) }, mountInline: (w) => live.set(w.id, w),
+    panes: { has: (id) => id === 'side' },
+  };
+  const args = { id: 'demo', title: 'Demo', html: '<p>hi</p>' };
+  assert.equal(inlineDef.parameters.properties.draft.type, 'boolean');
+  assert.match(await runTool('inline', { ...args, draft: 'true' }, ui), /^Error:.*boolean/);
+  assert.equal(live.size, 0);
+  assert.match(await runTool('inline', { ...args, draft: true }, ui), /Rendered hidden draft "demo"/);
+  assert.deepEqual(drafts.get('demo'), args);
+  assert.match(await runTool('inline', args, ui), /^Error:.*hidden draft/);
+  assert.match(await runTool('pane', args, ui), /^Error:.*hidden draft/);
+  assert.match(await runTool('inline', { ...args, id: 'side', draft: true }, ui), /^Error:.*open as a pane/);
+  assert.match(await runTool('publish', args, ui), /^Queued draft "demo"/);
+  assert.deepEqual(ops, ['demo']);
+  assert.equal(live.size, 0);
+  assert.equal(await runTool('close', args, ui), 'Discarded draft "demo".');
+  assert.match(await runTool('publish', args, ui), /^Error: no hidden draft/);
+  assert.match(await runTool('inline', args, ui), /^Rendered widget "demo"/);
+  assert.match(await runTool('inline', { ...args, draft: true }, ui), /^Error:.*already visible/);
+});
+
 test('inline without a usable id is refused instead of getting a made-up one', async () => {
   const mounted = [];
   const ui = { mountInline: (w) => mounted.push(w), inline: { has: () => false }, panes: { has: () => false } };

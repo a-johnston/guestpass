@@ -1,6 +1,6 @@
 // Tools the model can call. They run entirely in this page: HTML is rendered into sandboxed
-// iframes, either inline in the chat or in a side pane. Widgets and panes ("pages") share one
-// id namespace; rendering an id that already exists replaces it if it's the same kind.
+// iframes: hidden drafts, inline widgets, or side panes. Pages share one id namespace;
+// rendering an id that already exists replaces it if it's the same kind.
 //
 // The definitions and TOOL_SYSTEM_HINT are sent with every request, so they are deliberately terse (~840 tokens on a Qwen template, of which ~540 is the template's
 // fixed tool wrapper). Facts shared by all pages live once in the hint; descriptions state only
@@ -19,11 +19,13 @@ const fn = (name, description, properties, required) => ({
 });
 
 export const TOOL_DEFS = [
-  fn('inline', 'Render an HTML widget in the chat.', {
+  fn('inline', 'Render an HTML widget.', {
     id: idParam,
     title: { type: 'string' },
     html: htmlParam,
+    draft: { type: 'boolean', description: 'True: hidden draft. Otherwise: show immediately in chat.' },
   }, ['id', 'html']),
+  fn('publish', 'Show a hidden draft alongside your final reply. It starts fresh from its source.', { id: idParam }, ['id']),
   fn('pane', 'Open HTML in a pane beside the chat.', {
     id: { type: 'string' },
     title: { type: 'string' },
@@ -61,7 +63,7 @@ export const TOOL_DEFS = [
 ];
 
 /** Only offered when the model may be able to see images. */
-export const SCREENSHOT_DEF = fn('screenshot', 'See a page as an image, as the user sees it.', { id: idParam }, ['id']);
+export const SCREENSHOT_DEF = fn('screenshot', 'See a page (including a hidden draft) as an image.', { id: idParam }, ['id']);
 
 /** The tool list for a request: screenshot is left out once the model is known not to see images. */
 export function toolDefs({ vision }) {
@@ -73,7 +75,8 @@ export const TOOL_SYSTEM_HINT = 'Your tools can render web pages here: use them 
   "fetch() only reaches CORS-enabled servers: if blocked, don't retry. " +
   'In pages: kv is a store shared live by all pages and the kv tool (get(k), set(k, v), delete(k), all(); subscribe((k, v) => …) fires on every change). ' +
   'Defining window.onPatch = (data) => result lets the patch tool update a page in place. ' +
-  'Inline and pane pages share one id namespace: reusing an id replaces a page of the same kind. ' +
+  'Draft widgets with inline(draft: true) so work in progress stays out of the chat. Test with console output, patch, or screenshot if available. When ready, publish(id), then give your final reply. ' +
+  'Drafts, inline widgets, and panes share one id namespace: reusing an id replaces a page of the same kind. ' +
   "Inline widgets take their content's height: size them in px, not vh or height:100% (those grow without end). Panes fill their panel. " +
   'Each page is a single-file app: build large ones incrementally, starting small and then using edit. ' +
   'inline, pane, edit, and patch return console output. ' +
@@ -98,6 +101,7 @@ let autoId = 0;
 /**
  * Executes a tool call. `ui` supplies the DOM side:
  *   ui.mountInline({id, title, html}) — adds a widget card to the current reply, replacing any widget with that id
+ *   ui.drafts — {has(id), render(widget), remove(id), publish(id)}; publish queues the current draft for the final reply
  *   ui.inline — {has(id), remove(id), expand(id)} for inline widgets
  *   ui.panes — the pane manager (open/close/has/ids)
  *   ui.canRerender(id) / ui.rerender(id, html) — reload a widget or pane in place with new source (edit)
@@ -132,16 +136,32 @@ export async function runTool(name, rawArgs, ui) {
       if (!id) return 'Error: "id" is required.';
       // Never silently swap a page's kind: replacing a pane with a widget lost a whole app once.
       if (ui.panes.has(id)) return `Error: "${id}" is open as a pane. Use pane to replace it, or close it first.`;
+      if (args.draft !== undefined && typeof args.draft !== 'boolean') return 'Error: "draft" must be a boolean.';
+      const widget = { id, title: args.title, html: args.html };
+      if (args.draft) {
+        if (ui.inline.has(id)) return `Error: "${id}" is already visible. Use a new id for the draft.`;
+        ui.drafts.render(widget);
+        await settle(id);
+        return `Rendered hidden draft "${id}".\nConsole:\n${consoleOf(id)}`;
+      }
+      if (ui.drafts.has(id)) return `Error: "${id}" is a hidden draft. Use draft: true to replace it, or publish to show it.`;
       const replaced = ui.inline.has(id);
-      ui.mountInline({ id, title: args.title, html: args.html });
+      ui.mountInline(widget);
       await settle(id);
       return `${replaced ? 'Replaced' : 'Rendered'} widget "${id}".\nConsole:\n${consoleOf(id)}`;
+    }
+    case 'publish': {
+      const id = sanitizeId(args.id);
+      if (!ui.drafts.has(id)) return `Error: no hidden draft with id "${id}".`;
+      ui.drafts.publish(id);
+      return `Queued draft "${id}" to show with your final reply. If you edit or replace its source, publish again.`;
     }
     case 'pane': {
       const bad = checkHtml(args.html);
       if (bad) return bad;
       const id = sanitizeId(args.id) || `pane-${++autoId}`;
       if (ui.inline.has(id)) return `Error: "${id}" is an inline widget. Use inline to replace it, or close it first.`;
+      if (ui.drafts.has(id)) return `Error: "${id}" is a hidden draft. Use publish to show it in the chat, or close it first.`;
       const replaced = ui.panes.has(id);
       ui.panes.open(id, args.title || ui.panes.titleOf(id) || id, args.html);
       await settle(id);
@@ -168,12 +188,13 @@ export async function runTool(name, rawArgs, ui) {
       const id = sanitizeId(args.id);
       if (ui.panes.has(id)) { ui.panes.close(id); return `Closed pane "${id}".`; }
       if (ui.inline.has(id)) { ui.inline.remove(id); return `Removed widget "${id}".`; }
-      return `No widget or pane with id "${id}". Open panes: ${ui.panes.ids().join(', ') || '(none)'}`;
+      if (ui.drafts.has(id)) { ui.drafts.remove(id); return `Discarded draft "${id}".`; }
+      return `No page with id "${id}".`;
     }
     case 'read_console': {
       const id = sanitizeId(args.id);
       const f = getFrame(id);
-      if (!f) return `No widget or pane with id "${args.id}".`;
+      if (!f) return `No page with id "${id}".`;
       // Only what's new since the last look (render/edit/patch results count as a look), so
       // polling a page that reports on a timer isn't buried in old lines. `wait` holds the call
       // until something new arrives, since output from timers lands after the page has loaded.
@@ -194,7 +215,7 @@ export async function runTool(name, rawArgs, ui) {
       }
       const id = sanitizeId(args.id);
       const f = getFrame(id);
-      if (!f || !ui.canRerender(id)) return `Error: no widget or pane with id "${id}".`;
+      if (!f || !ui.canRerender(id)) return `Error: no page with id "${id}".`;
       if (typeof args.new !== 'string') return 'Error: "new" must be a string.';
       const byLines = args.old == null && (args.start != null || args.end != null);
       if (!byLines && typeof args.old !== 'string') return 'Error: give "old" (text to replace) or "start"/"end" (lines to replace).';
@@ -225,14 +246,14 @@ export async function runTool(name, rawArgs, ui) {
       }
       const id = sanitizeId(args.id);
       const f = getFrame(id);
-      if (!f) return `Error: no widget or pane with id "${id}". Open pages: ${ui.listPages().map((p) => p.id).join(', ') || '(none)'}`;
+      if (!f) return `Error: no page with id "${id}". Open pages: ${ui.listPages().map((p) => p.id).join(', ') || '(none)'}`;
       return readSource(f.html, args.start, args.end);
     }
     case 'screenshot': {
       const id = sanitizeId(args.id);
-      const isPane = ui.panes.has(id);
-      if (!getFrame(id) || !(isPane || ui.inline.has(id))) return `Error: no widget or pane with id "${id}".`;
-      if (!isPane) ui.inline.expand(id); // "as the user sees it": a collapsed widget is shown first
+      const isPane = ui.panes.has(id), isInline = ui.inline.has(id);
+      if (!getFrame(id) || !(isPane || isInline || ui.drafts.has(id))) return `Error: no page with id "${id}".`;
+      if (isInline) ui.inline.expand(id); // a collapsed live widget is shown first; drafts stay hidden
       if (isPane) {
         ui.panes.focus(id); // a pane behind another tab has no layout to draw
         // Let it lay out. Background browser tabs never run animation frames, hence the timer.
