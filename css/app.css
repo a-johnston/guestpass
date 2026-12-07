@@ -157,7 +157,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 
 .msg { border-radius: var(--radius); overflow-wrap: anywhere; }
 .msg.user {
-  background: var(--user-bg); color: var(--user-text); white-space: pre-wrap;
+  background: var(--user-bg); color: var(--user-text);
   padding: 10px 14px; max-width: min(85%, 700px); align-self: flex-end;
 }
 .msg.assistant { padding: 2px 0; }
@@ -170,6 +170,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .msg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; margin-top: 6px; margin-left: -6px; }
 .msg-btn, .stats-detail { padding: 2px 6px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .stats-detail { flex-basis: 100%; }
+.msg.user .msg-btn { color: inherit; }
+.msg.user .msg-btn:hover { background: rgb(0 0 0 / .18); }
+.msg.user .msg-btn:focus-visible { outline-color: currentColor; }
 
 .reasoning { margin-bottom: 8px; color: var(--muted); font-size: 13px; }
 .reasoning summary { cursor: pointer; }
@@ -192,6 +195,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .md img { max-width: 100%; }
 .md a { color: var(--accent); }
 .md blockquote { margin-left: 0; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
+.msg.user .md :is(a, blockquote) { color: inherit; }
+.msg.user .md :not(pre) > code { background: rgb(0 0 0 / .18); }
+.msg.user .md pre { color: var(--text); }
 
 .code-block { margin: 1em 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--code-bg); }
 .code-block pre { margin: 0; border: none; border-radius: 0; }

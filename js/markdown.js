@@ -1,4 +1,4 @@
-// Markdown → sanitized HTML for assistant messages.
+// Markdown → sanitized HTML for chat messages.
 import { marked } from '../vendor/marked.esm.min.js';
 import DOMPurify from '../vendor/purify.es.min.mjs';
 

@@ -571,12 +571,16 @@ function wireComposer() {
 
 function autosize() {
   const p = el.prompt;
+  const messages = el.messages;
+  const scrollTop = messages.scrollTop;
   p.style.height = 'auto';
   // scrollHeight excludes the border; with border-box sizing, leaving it out makes the box
   // 2px short, so the textarea overflows and flashes a scrollbar on every keystroke.
   const full = p.scrollHeight + (p.offsetHeight - p.clientHeight);
   p.style.height = `${Math.min(full, PROMPT_MAX_PX)}px`;
   p.style.overflowY = full > PROMPT_MAX_PX ? 'auto' : 'hidden';
+  // Measuring at one row temporarily enlarges the chat viewport and can clamp its scroll offset.
+  messages.scrollTop = scrollTop;
 }
 
 function setBusy(busy) {
@@ -1173,8 +1177,15 @@ function h(tag, className, text) {
 }
 
 function addUserMessage(text, parts = []) {
-  const msg = h('div', 'msg user', text || null);
+  const msg = h('div', 'msg user');
+  if (text) {
+    const body = h('div', 'md');
+    renderMarkdown(body, text, { final: true });
+    msg.append(body);
+  }
   if (parts.length) msg.append(mediaRow(parts));
+  const footer = buildFooter(text);
+  if (footer) msg.append(footer);
   append(msg);
 }
 
@@ -1186,8 +1197,8 @@ function notice(text, kind = 'info') {
 let codeRunCounter = 0;
 
 /**
- * Always-visible row under a response: Copy (raw markdown) and a stats summary that expands into
- * a detail line. Rounds that only called tools get stats but no Copy. Returns null if empty.
+ * Always-visible message footer: Copy (raw markdown) and, for replies, an expandable stats
+ * summary. Rounds that only called tools get stats but no Copy. Returns null if empty.
  */
 function buildFooter(content, stats) {
   if (!content && !stats) return null;

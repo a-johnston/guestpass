@@ -16,8 +16,9 @@ const tools = await import('../js/tools.js');
 const source = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace(/\ninit\(\);\s*$/, '');
 const reply = (extra = {}) => ({ content: 'done', reasoning: '', toolCalls: [], usage: { total_tokens: 700 }, finishReason: 'stop', stored: false, ...extra });
 const node = () => ({
-  hidden: false, dataset: {}, style: {}, children: [],
-  setAttribute() {}, querySelector: () => node(), addEventListener() {}, focus() {},
+  hidden: false, dataset: {}, style: {}, children: [], listeners: {},
+  setAttribute() {}, querySelector: () => node(), focus() {},
+  addEventListener(type, handler) { this.listeners[type] = handler; },
   classList: { contains: () => false, toggle() {} },
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); },
   append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
@@ -31,6 +32,7 @@ function app(responses = [], onTool = null, extra = {}) {
     ...content, ...compaction, ...items, ...tools, runRecall, buildResponsesBody, fallbackFor, chainRecovery, connectionLabel, capabilitiesFrom, effortLabel, GenerationLoopError,
     compactHistory: (...args) => { compactionRuns++; return compaction.compactHistory(...args); },
     document: { getElementById: node, createElement: node }, createPaneManager: () => ({ has: () => false, ids: () => [] }),
+    renderMarkdown() {}, mediaRow: () => node(),
     createFrame: (id, html, options) => { removeFrame(id); const iframe = node(); frames.set(id, { iframe, html, options }); return iframe; },
     getFrame: (id) => frames.get(id), removeFrame, structuredClone, AbortController, AbortSignal, performance,
     setTimeout: (...args) => setTimeout(...args), clearTimeout: (id) => clearTimeout(id), // late-bound: mock timers apply
@@ -40,7 +42,7 @@ function app(responses = [], onTool = null, extra = {}) {
     ...extra,
   });
   vm.runInContext(source + `
-    setBusy = () => {}; followScroll = () => {}; addUserMessage = () => {};
+    setBusy = () => {}; followScroll = () => {};
     tray = { restore(parts) { restored.push(...parts); } };
     notice = (text) => { notices.push(text); return { append() {} }; };
     createAssistantView = () => {
@@ -48,10 +50,52 @@ function app(responses = [], onTool = null, extra = {}) {
       views.push(view);
       return view;
     };
-    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, stop, selectModel, renderModelPicker, renderModelNote, showWaiting, newSession, el };
+    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, stop, selectModel, renderModelPicker, renderModelNote, showWaiting, newSession, autosize, el };
   `, context);
   return { ...context.app, requests, notices, executed, views, restored, frames, get compactionRuns() { return compactionRuns; } };
 }
+test('user messages render finished Markdown and copy its original source', async () => {
+  const rendered = [], copied = [];
+  const a = app([], null, {
+    renderMarkdown: (body, text, { final }) => rendered.push({ body, text, final }),
+    navigator: { clipboard: { writeText: async (text) => copied.push(text) } },
+    setTimeout() {},
+  });
+  const text = '# Heading\n\nSome **bold** text';
+  a.pushUser(text);
+  const [message] = a.el.messages.children;
+  const [body, footer] = message.children;
+  assert.equal(body.className, 'md');
+  assert.deepEqual(rendered, [{ body, text, final: true }]);
+  assert.equal(footer.className, 'msg-actions');
+  const [copy] = footer.children;
+  await copy.listeners.click();
+  assert.deepEqual(copied, [text]);
+  assert.equal(copy.textContent, 'Copied');
+  assert.equal(a.state.messages[0].content, text);
+});
+
+test('attachment-only user messages have no Markdown body or copy footer', () => {
+  const media = node();
+  const a = app([], null, { mediaRow: () => media });
+  a.pushUser('', [{ type: 'file', file: { filename: 'notes.txt' } }]);
+  assert.deepEqual(a.el.messages.children[0].children, [media]);
+});
+
+test('textarea measurement retains the chat scroll position', () => {
+  const { el: { prompt, messages }, autosize } = app();
+  messages.scrollTop = 300;
+  Object.assign(prompt, { offsetHeight: 44, clientHeight: 42 });
+  Object.defineProperty(prompt, 'scrollHeight', { get() {
+    assert.equal(prompt.style.height, 'auto');
+    messages.scrollTop = 200; // the temporarily taller history clamps its scroll position
+    return 132;
+  } });
+  autosize();
+  assert.equal(prompt.style.height, '134px');
+  assert.equal(messages.scrollTop, 300);
+});
+
 const history = () => [{ role: 'user', content: 'go' }, ...Array.from({ length: 10 }, () => ({ role: 'assistant', content: '', reasoning: 'First. ' + 'x'.repeat(3900) + '. Last.' }))];
 
 const widget = { id: 'demo', title: 'Demo', html: '<p>draft</p>' };
