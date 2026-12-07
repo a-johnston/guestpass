@@ -31,8 +31,34 @@ test('server errors and context overflows never switch media off', () => {
   assert.equal(fallbackFor(err(413, 'request entity too large'), FILES, allOn), null);
 });
 
-test('existing fallbacks still match as before', () => {
-  assert.equal(fallbackFor(err(500, 'tools param requires --jinja flag'), NONE, allOn)?.key, 'toolsSupported');
+test('explicit tool capability errors switch tools off', () => {
+  const errors = [
+    err(500, 'HTTP 500: tools param requires --jinja flag'),
+    err(400, 'HTTP 400: This model does not support tool calling.'),
+    err(400, 'Tool calls are not supported for this model.'),
+    err(400, 'Unsupported parameter: "tools".'),
+    Object.assign(err(400, 'This request option is unavailable.'), { code: 'unsupported_parameter', param: 'tools' }),
+  ];
+  for (const error of errors) assert.equal(fallbackFor(error, NONE, allOn)?.key, 'toolsSupported', error.message);
+});
+
+test('tool history, schema and other request failures do not switch tools off', () => {
+  const errors = [
+    err(400, 'HTTP 400: Tool calls need results before the next message.'),
+    err(400, 'Unknown or duplicate tool result call_id: call_1.'),
+    err(400, 'Tool calls are not supported in user messages.'),
+    err(400, 'This model does not support tools together with this input format.'),
+    err(400, 'Unsupported parameter: tools[0].'),
+    Object.assign(err(400, 'Tool calls are not supported.'), { code: 'unsupported_parameter', param: 'input[2]' }),
+    Object.assign(err(400, 'Malformed tool schema.'), { code: 'invalid_request', param: 'tools' }),
+    err(400, 'Context length exceeded with tools'),
+    err(502, 'HTTP 502: <!doctype html><title>Tool gateway</title>'),
+    err(500, 'jinja: exception rendering tool arguments'),
+  ];
+  for (const error of errors) assert.equal(fallbackFor(error, NONE, allOn), null, error.message);
+});
+
+test('reasoning and usage fallbacks still match', () => {
   assert.equal(fallbackFor(err(400, 'unsupported field: reasoning_content'), NONE, allOn)?.key, 'sendReasoning');
   assert.equal(fallbackFor(err(400, 'unknown field stream_options'), NONE, allOn)?.key, 'requestUsage');
 });

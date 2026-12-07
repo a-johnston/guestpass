@@ -21,6 +21,7 @@ const node = () => ({
   classList: { contains: () => false, toggle() {} },
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); },
   append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
+  replaceChildren(...children) { this.children = []; this.append(...children); },
 });
 function app(responses = [], onTool = null) {
   const requests = [], notices = [], executed = [], views = [], frames = new Map();
@@ -44,7 +45,7 @@ function app(responses = [], onTool = null) {
       views.push(view);
       return view;
     };
-    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, selectModel, el };
+    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, selectModel, renderModelPicker, el };
   `, context);
   return { ...context.app, requests, notices, executed, views, frames, get compactionRuns() { return compactionRuns; } };
 }
@@ -302,14 +303,45 @@ test('learned output cap invalidated, reported window untouched', async () => {
     assert.equal(a.state.context.floor, reported ? 0 : 5000);
   }
 });
-test('tools fallback recomputes frozen stubs without recall references', async () => {
+test('tools fallback shows the disabled state and recomputes frozen stubs without recall', async () => {
   const error = Object.assign(new Error('tools param requires --jinja flag'), { status: 500 });
   const a = app([error, reply()]); a.state.messages = history(); a.state.context.max = 6000;
+  a.state.conn = 'ok';
+  a.state.cfg.system = 'Keep my custom instructions.';
+  a.renderModelPicker();
+  assert.equal(a.el.toolStatus.textContent, 'Enabled');
   a.adoptCompaction('quiet');
   assert.match(JSON.stringify(a.state.compaction.messages), /recall/);
   await a.runTurn();
   assert.equal(a.state.toolsSupported, false);
+  assert.equal(a.el.toolStatus.textContent, 'Disabled');
+  assert.match(a.notices[0], /Tool calls are disabled for this session.*tools param requires --jinja flag/);
+  assert.equal(a.requests[1].instructions, a.state.cfg.system);
+  assert.equal(a.requests[1].tools, undefined);
   assert.doesNotMatch(JSON.stringify(a.requests[1]), /recall/);
+});
+test('a tool-history error after compaction is surfaced without disabling previously working tools', async () => {
+  const error = Object.assign(new Error('HTTP 400: Supply one result for every pending tool call in the same request.'), {
+    status: 400, apiError: true, code: 'invalid_request', param: 'input',
+  });
+  const called = withTool('kv', {});
+  Object.assign(called, { stored: true, responseId: 'before-compact', usage: { total_tokens: 5000 } });
+  const a = app([called, error]); a.state.messages = history();
+  a.state.context = { used: 0, max: 6000, reported: true, floor: 0 };
+  a.state.conn = 'ok';
+  a.state.cfg.system = 'Keep my custom instructions.';
+  a.renderModelPicker();
+  await assert.rejects(a.runTurn(), (e) => e === error);
+  assert.deepEqual(a.executed, ['kv']);
+  assert.ok(a.state.compaction);
+  assert.equal(a.requests.length, 2, 'no silent retry without tools');
+  assert.equal(a.requests[1].previous_response_id, undefined);
+  assert.equal(a.requests[1].instructions, a.requests[0].instructions);
+  assert.match(a.requests[1].instructions, /Older steps may be compacted into stubs with recall ids/);
+  assert.deepEqual(a.requests[1].tools, a.requests[0].tools);
+  assert.ok(a.requests[1].tools.some((t) => t.name === 'recall'));
+  assert.equal(a.state.toolsSupported, true);
+  assert.equal(a.el.toolStatus.textContent, 'Enabled');
 });
 test('manual compaction in a partially completed multi-call batch keeps all pairs live', async () => {
   const calls = ['a', 'b'].map((id) => ({ id, type: 'function', function: { name: 'kv', arguments: '{}' } }));

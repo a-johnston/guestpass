@@ -13,6 +13,13 @@ test('recall definition and dispatch', async () => {
   assert.equal(await runTool('recall', { id: 'r1' }, { recall: (a) => a.id }), 'r1');
 });
 
+test('web_fetch is offered without vision and dispatches separately from widgets', async () => {
+  const { toolDefs, RENDER_TOOLS } = await import('../js/tools.js');
+  assert.ok(toolDefs({ vision: false }).some((d) => d.function.name === 'web_fetch'));
+  assert.equal(RENDER_TOOLS.has('web_fetch'), false);
+  assert.match(await runTool('web_fetch', '{"id":"not-a-response"}', {}), /unknown or expired web response id/);
+});
+
 test('page renders and edits reject copied history placeholders before touching a page', async () => {
   const { OMITTED_MARKER, compactHistory } = await import('../js/compact.js');
   const history = (name, args) => [

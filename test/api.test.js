@@ -106,10 +106,11 @@ test('streamChat chat dialect is unchanged', async () => {
 });
 
 test('streamChat error fields', async () => {
-  const apiErr = '{"error":{"message":"nope","code":"previous_response_not_found"}}';
+  const apiErr = '{"error":{"message":"nope","code":"previous_response_not_found","param":"previous_response_id"}}';
   await withFetch(() => new Response(apiErr, { status: 404 }), async () => {
     await assert.rejects(streamChat({ baseUrl: 'http://x/v1', body: {}, dialect: 'responses' }),
-      (e) => e.status === 404 && e.code === 'previous_response_not_found' && e.apiError === true && e.message === 'HTTP 404: nope');
+      (e) => e.status === 404 && e.code === 'previous_response_not_found' && e.param === 'previous_response_id'
+        && e.apiError === true && e.message === 'HTTP 404: nope');
   });
   await withFetch(() => new Response('Not Found', { status: 404 }), async () => {
     await assert.rejects(streamChat({ baseUrl: 'http://x/v1', body: {}, dialect: 'responses' }),

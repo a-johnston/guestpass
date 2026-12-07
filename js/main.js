@@ -87,6 +87,7 @@ const el = {
   modelSelect: $('model-select'),
   effortField: $('effort-field'),
   effortSelect: $('effort-select'),
+  toolStatus: $('tool-status'),
   modelNote: $('model-note'),
   ctx: $('ctx'),
   ctxPop: $('ctx-pop'),
@@ -247,6 +248,12 @@ function renderModelPicker() {
     el.effortSelect.value = state.effort;
   }
   el.modelNote.hidden = models.length < 2;
+  renderToolStatus();
+}
+
+function renderToolStatus() {
+  const text = state.toolsSupported ? 'Enabled' : 'Disabled';
+  if (el.toolStatus.textContent !== text) el.toolStatus.textContent = text;
 }
 
 /** The dot's state and label; detail is the popover's text (defaults to the label). */
@@ -809,7 +816,10 @@ async function runTurn() {
           else state[fallback.key] = false;
           if (state.compaction) adoptCompaction('quiet');
           view.remove();
-          if (fallback.notice) notice(fallback.notice, 'warn');
+          if (fallback.key === 'toolsSupported') {
+            renderToolStatus();
+            notice(`${fallback.notice} Server response: ${e.message}`, 'warn');
+          } else if (fallback.notice) notice(fallback.notice, 'warn');
           rounds--;
           continue;
         }

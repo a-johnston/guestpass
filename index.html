@@ -30,6 +30,7 @@
   <link rel="modulepreload" href="js/srcdoc.js" />
   <link rel="modulepreload" href="js/stream.js" />
   <link rel="modulepreload" href="js/tools.js" />
+  <link rel="modulepreload" href="js/web-fetch.js" />
 </head>
 <body>
   <svg hidden aria-hidden="true">
@@ -78,6 +79,7 @@
           <div id="conn-options" class="ctx-section conn-options" hidden>
             <div class="conn-field"><label for="model-select">Model</label><select id="model-select"></select></div>
             <div class="conn-field" id="effort-field" hidden><label for="effort-select">Thinking</label><select id="effort-select"></select></div>
+            <div class="conn-field"><span>Tool calls</span><span id="tool-status" role="status" aria-label="Tool calls"></span></div>
             <p id="model-note" class="muted small conn-note" hidden>A switch applies from your next message, which may wait while the model loads.</p>
           </div>
         </div>

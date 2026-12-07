@@ -4,7 +4,7 @@ A static, no-build chat front-end for any OpenAI-compatible server with tools fo
 
 Long conversations are compacted in deterministic, frozen steps when the reported context reaches 60% of the window and compaction would free at least 10%, aiming for roughly a third of the window. If a server does not advertise its window, Guestpass can learn it from a context-limit reply, compact, and continue. The Compact button also clears sent media. Only the history sent to the model changes: the chat and saved session keep everything. The model's `recall` tool can retrieve original items by the ids in stubs, list preserved notes or removed ranges, or search the full history with a regex; large results are paged.
 
-Model-authored HTML widgets run in `<iframe sandbox="allow-scripts …">` without `allow-same-origin`. Its origin is opaque, so it cannot reach the parent page's DOM, JS state (including the API key) or storage. It can still load scripts from CDNs and make network requests of its own. Individual widgets can coordinate through the `kv` store.
+Model-authored HTML widgets run in `<iframe sandbox="allow-scripts …">` without `allow-same-origin`. Widgets cannot reach the parent page's DOM, JS state (including the API key) or storage. Widgets can still load scripts from CDNs and make network requests. Individual widgets can coordinate through the `kv` store.
 
 ## Development
 

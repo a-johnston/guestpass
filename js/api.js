@@ -183,8 +183,8 @@ export function connectionLabel({ model, dialect, chain }) {
  * Streams one reply. dialect 'chat' posts to /chat/completions; 'responses' posts `body` as is
  * to /responses. onUpdate receives the partial accumulated reply ({content, reasoning,
  * toolCalls, …}) as it arrives. Resolves to the final reply; for 'responses' it also carries
- * responseId and stored. HTTP errors carry status, the API's error code, and apiError (the body
- * was a JSON error object, i.e. the route exists).
+ * responseId and stored. HTTP errors carry status, any API error code and parameter, and apiError
+ * (the body was a JSON error object, i.e. the route exists).
  */
 export async function streamChat({ baseUrl, apiKey, body, signal, onUpdate, dialect = 'chat' }) {
   const responses = dialect === 'responses';
@@ -212,6 +212,7 @@ export async function streamChat({ baseUrl, apiKey, body, signal, onUpdate, dial
     err.status = res.status;
     err.apiError = !!apiErr;
     if (apiErr?.code) err.code = apiErr.code;
+    if (typeof apiErr?.param === 'string') err.param = apiErr.param;
     throw err;
   }
 
