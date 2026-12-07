@@ -1,7 +1,8 @@
 import { readShareFromHash, normalizeBaseUrl, buildShareLink } from './config.js';
 import { listModels, streamChat, GenerationLoopError, fetchProps, fetchStatus, capabilitiesFrom, chainRecovery, connectionLabel, effortLabel } from './api.js';
 import { toolDefs, TOOL_SYSTEM_HINT, RENDER_TOOLS, runTool, sanitizeId } from './tools.js';
-import { createFrame, removeFrame, getFrame } from './frames.js';
+import { createFrame, removeFrame, getFrame, resetFrames } from './frames.js';
+import { clearWebSnapshots } from './web-fetch.js';
 import { createPaneManager } from './panes.js';
 import { renderMarkdown } from './markdown.js';
 import { sessionToMarkdown, formatDuration, formatSeconds } from './session.js';
@@ -30,7 +31,8 @@ const $ = (id) => document.getElementById(id);
 
 // The page has two faces: without a `#<payload>` link it is a link builder; with one it is the chat.
 // All state lives in memory only. Nothing is written to localStorage/sessionStorage/cookies,
-// and the address bar only changes when the user presses Connect. Reloading is "clear chat".
+// and the address bar only changes when the user presses Connect. So leaving the page loses the
+// chat (it asks first), and New Session starts over on the same connection.
 const state = {
   cfg: { baseUrl: '', apiKey: '', model: '', system: '' },
   // Optional request features. Each is on until the server rejects a request because of it;
@@ -47,6 +49,9 @@ const state = {
   server: { props: null, status: null }, // /props and /v1/status, fetched at connect
   effort: null, // reasoning effort sent with each request; null when the model offers no choice
   effortPick: null, // the effort the user chose: kept across models that offer it
+  // The model the server last answered with (at connect: the one its list says is loaded, else
+  // the chosen one). Choosing another means a load and a full resend: see renderModelNote.
+  lastModel: null,
   modelsUsed: new Set(), // for the saved session's header
   context: { used: null, max: null, reported: false, floor: 0 },
   compaction: null, // {messages, upTo}: independent send-shape snapshot; local history stays whole
@@ -97,6 +102,8 @@ const el = {
   ctxSpeed: $('ctx-speed'),
   ctxHint: $('ctx-compact-hint'),
   clearMedia: $('clear-media'),
+  newSession: $('new-session'),
+  newSessionHint: $('new-session-hint'),
   panesShow: $('panes-show'),
   cfgStatus: $('cfg-status'),
   resizer: $('resizer'),
@@ -115,9 +122,29 @@ const panes = createPaneManager({
 
 // ---------------------------------------------------------------- startup
 
+const LEAVE_WARNING = 'Leave this chat? It isn’t saved anywhere, so it and its pages will be lost. ⌘/Ctrl+S saves it as session.md first.';
+let leaving = false; // the user already agreed to lose the chat: don't ask again on the way out
+
+/** Whether there's a conversation to lose: nothing outlives the page. */
+const hasChat = () => state.messages.length > 0 || state.queue.length > 0 || panes.count > 0;
+/** Whether leaving loses anything, counting a message still being written. */
+const unsaved = () => hasChat() || !!el.prompt.value.trim() || tray?.count > 0;
+
 function init() {
   // Connect, Back/Forward, or pasting another link into this tab: start over with the new hash.
-  window.addEventListener('hashchange', () => location.reload());
+  // Declined, the address bar goes back to the link this chat runs on.
+  const here = location.href;
+  window.addEventListener('hashchange', () => {
+    if (unsaved() && !confirm(LEAVE_WARNING)) return history.replaceState(null, '', here);
+    leaving = true;
+    location.reload();
+  });
+  // Closing the tab, reloading or following a link away: the browser asks, in its own words.
+  window.addEventListener('beforeunload', (e) => {
+    if (leaving || !unsaved()) return;
+    e.preventDefault();
+    e.returnValue = true; // browsers before the preventDefault() form
+  });
 
   let shared = null;
   let linkError = null;
@@ -172,6 +199,7 @@ async function connect() {
     state.models = models;
     state.cfg.model = models[0]?.id || '';
     state.effort = models[0]?.effort?.initial ?? null;
+    state.lastModel = models.find((m) => m.status === 'loaded')?.id || state.cfg.model || null;
     state.conn = 'ok';
     showConnection();
     renderModelPicker();
@@ -249,13 +277,36 @@ function renderModelPicker() {
     el.effortSelect.replaceChildren(...choice.levels.map((e) => option(e, effortLabel(e))));
     el.effortSelect.value = state.effort;
   }
-  el.modelNote.hidden = models.length < 2;
   renderToolStatus();
+  renderModelNote();
 }
 
 function renderToolStatus() {
   const text = state.toolsSupported ? 'Enabled' : 'Disabled';
   if (el.toolStatus.textContent !== text) el.toolStatus.textContent = text;
+}
+
+/**
+ * The warning under the menus while the chosen model isn't the one the server last answered with:
+ * the next request waits for the server to load it and, since a switch resends the whole chat,
+ * to read everything again.
+ */
+function renderModelNote() {
+  const { model } = state.cfg;
+  el.modelNote.hidden = !model || !state.lastModel || model === state.lastModel;
+  if (el.modelNote.hidden) return;
+  const name = modelName(currentModel()) || model;
+  const used = state.context.used;
+  el.modelNote.textContent = state.messages.length
+    ? `Your next message will wait while the server loads ${name} and reprocesses the chat so far${used ? ` (~${formatTokens(used)} tokens)` : ''}.`
+    : `Your next message will wait while the server loads ${name}.`;
+}
+
+/** Records that `model` answered: the server has it loaded now. */
+function answeredBy(model) {
+  if (!model || model === state.lastModel) return;
+  state.lastModel = model;
+  renderModelNote();
 }
 
 /** The dot's state and label; detail is the popover's text (defaults to the label). */
@@ -531,6 +582,8 @@ function autosize() {
 function setBusy(busy) {
   state.busy = busy;
   el.stop.hidden = !busy;
+  el.newSession.disabled = busy;
+  el.newSession.title = busy ? 'Start a new session once the reply finishes' : '';
   updatePlaceholder();
   renderModelPicker();
   if (!busy) el.prompt.focus();
@@ -776,6 +829,7 @@ async function runTurn() {
       const snapshot = state.compaction;
       const { body, used, chained, held } = req;
       const { dialect } = state.api;
+      const stopWaiting = showWaiting(view, body.model);
       try {
         result = await streamChat({
           baseUrl: state.cfg.baseUrl,
@@ -784,7 +838,11 @@ async function runTurn() {
           dialect,
           signal: ctrl.signal,
           onUpdate: (p) => {
-            if (!firstToken && (p.content || p.reasoning || p.toolCalls.length)) firstToken = performance.now();
+            if (!firstToken && (p.content || p.reasoning || p.toolCalls.length)) {
+              firstToken = performance.now();
+              stopWaiting();
+              answeredBy(body.model);
+            }
             partial = p;
             view.update(p);
             showLiveContext(p, firstToken);
@@ -842,10 +900,13 @@ async function runTurn() {
         }
         view.fail(e, () => { view.remove(); runTurn(); });
         return;
+      } finally {
+        stopWaiting();
       }
       state.stream = null;
       consecutiveLoops = 0;
       if (body.model) state.modelsUsed.add(body.model);
+      answeredBy(body.model);
       if (result.usage) {
         const u = result.usage;
         state.context.used = u.total_tokens ?? (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0);
@@ -962,6 +1023,46 @@ async function runTurn() {
     }
     setBusy(false);
   }
+}
+
+const STATUS_POLL_MS = 1000;
+
+/** The pending reply's line for a model status from the server's list, or null to leave it be. */
+function waitingText(status, name) {
+  if (status === 'loading') return `Loading ${name}…`;
+  if (status === 'downloading') return `Downloading ${name}…`;
+  if (status === 'loaded') return 'Reading the prompt…';
+  return null;
+}
+
+/**
+ * Until a request's first output, says in the pending reply what it waits on: a model switch and,
+ * on servers whose model list reports status (llama.cpp's router mode, llm-launcher's bridge), the
+ * load and then the prompt being read. Polls the list for that, only while waiting. Returns stop.
+ */
+function showWaiting(view, id) {
+  const model = state.models.find((m) => m.id === id);
+  if (!model) return () => {};
+  const name = modelName(model);
+  if (id !== state.lastModel) view.waiting(`Switching to ${name}…`);
+  if (model.status == null) return () => {};
+  let stopped = false;
+  let timer = 0;
+  const poll = async () => {
+    const { baseUrl, apiKey } = state.cfg;
+    const status = await listModels({ baseUrl, apiKey, signal: AbortSignal.timeout(5 * STATUS_POLL_MS) })
+      .then((list) => list.find((m) => m.id === id)?.status, () => null);
+    if (stopped) return;
+    const text = waitingText(status, name);
+    if (text) view.waiting(text);
+    if (status !== 'loaded') timer = setTimeout(poll, STATUS_POLL_MS); // loaded: it reads the prompt next
+  };
+  // A reply that starts quickly never polls.
+  timer = setTimeout(poll, STATUS_POLL_MS / 2);
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
 }
 
 function renderDraft(widget) {
@@ -1227,6 +1328,10 @@ function createAssistantView() {
 
   return {
     extras,
+    /** What the request waits on before any output, e.g. "Loading Model A…". */
+    waiting(text) {
+      body.dataset.waiting = text;
+    },
     update(p) {
       latest = p;
       trackThinking(p);
@@ -1390,12 +1495,56 @@ function wireConnectionDetails() {
 
 /** The counter toggles the context details. */
 function wireContextDetails() {
-  const setOpen = wirePopover(el.ctx, el.ctxPop, renderContextDetails);
+  const setOpen = wirePopover(el.ctx, el.ctxPop, () => { renderContextDetails(); armNewSession(false); });
   // Closing after Compact leaves its notice in the chat in view.
   el.clearMedia.addEventListener('click', () => { clearMedia(); setOpen(false); });
+  // Nothing keeps a chat, so with one to lose the first click only asks again.
+  el.newSession.addEventListener('click', () => {
+    if (state.busy) return;
+    if (hasChat() && !newSessionArmed) return armNewSession(true);
+    newSession();
+    setOpen(false);
+  });
   el.ctxPop.addEventListener('change', (e) => {
     if (e.target.name === 'think-mode') state.thinkingMode = e.target.value;
   });
+}
+
+let newSessionArmed = false;
+
+/** New Session's button, or (armed) its confirmation that this chat will be lost. */
+function armNewSession(armed) {
+  newSessionArmed = armed;
+  el.newSession.classList.toggle('danger', armed);
+  el.newSession.textContent = armed ? 'Discard Chat' : 'New Session';
+  el.newSessionHint.textContent = armed ? 'It isn’t saved anywhere: ⌘/Ctrl+S saves it first.' : '';
+}
+
+/**
+ * Starts over on the same connection, model and settings: the chat, queue, widgets, panes,
+ * shared store and saved web responses go. A message being written stays. Not while a reply runs.
+ */
+function newSession() {
+  if (state.busy) return;
+  takeQueue();
+  panes.clear();
+  resetFrames(); // Also removes draft frames and Run previews.
+  clearWebSnapshots();
+  state.inline.clear();
+  state.mirrors.clear();
+  state.drafts.clear();
+  state.messages = [];
+  state.compaction = null;
+  state.chainHead = null;
+  state.context.used = null;
+  state.modelsUsed = new Set();
+  lastStats = null;
+  el.messages.replaceChildren(el.empty);
+  el.empty.hidden = false;
+  following = true;
+  updateContext();
+  renderModelNote(); // no chat left to reprocess
+  el.prompt.focus();
 }
 
 function wireSaveShortcut() {

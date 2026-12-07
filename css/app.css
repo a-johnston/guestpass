@@ -133,13 +133,15 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .ctx-compact { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .clear-media { padding: 4px 12px; border-color: var(--border); }
 .clear-media:enabled:hover { background: var(--border); }
+.clear-media.danger, .clear-media.danger:enabled:hover { background: var(--danger); border-color: var(--danger); }
+.clear-media.danger:enabled:hover { filter: brightness(1.1); }
 .conn-text { margin: 0; overflow-wrap: anywhere; }
 #conn-retry { margin-top: 8px; }
 .conn-options { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; align-items: center; }
 .conn-field { display: contents; }
 .conn-options select { width: 100%; padding: 4px 8px; }
 .conn-options select:disabled { color: var(--muted); cursor: default; }
-.conn-note { grid-column: 1 / -1; margin: 0; }
+.conn-note { grid-column: 1 / -1; margin: 0; padding: 6px 8px; font-size: 12px; border: 1px solid var(--warn); border-radius: 6px; }
 
 #messages {
   flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
@@ -160,6 +162,8 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 }
 .msg.assistant { padding: 2px 0; }
 .msg.assistant.pending .md::after { content: "…"; color: var(--muted); animation: pulse .8s infinite alternate; }
+/* What a request waits on before its first output: a model switch, a load, the prompt being read. */
+.msg.assistant.pending .md[data-waiting]::after { content: attr(data-waiting); font-size: 13px; animation-duration: 1.2s; }
 .msg.assistant[data-calling]:not([data-calling=""])::after { content: attr(data-calling); display: block; color: var(--muted); font-size: 13px; margin-top: 4px; }
 .msg.assistant.error .md { color: var(--danger); white-space: pre-wrap; }
 .retry-row { margin-top: 8px; }

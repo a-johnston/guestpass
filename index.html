@@ -80,7 +80,8 @@
             <div class="conn-field"><label for="model-select">Model</label><select id="model-select"></select></div>
             <div class="conn-field" id="effort-field" hidden><label for="effort-select">Thinking</label><select id="effort-select"></select></div>
             <div class="conn-field"><span>Tool calls</span><span id="tool-status" role="status" aria-label="Tool calls"></span></div>
-            <p id="model-note" class="muted small conn-note" hidden>A switch applies from your next message, which may wait while the model loads.</p>
+            <!-- Shown while the chosen model isn't the one the server last answered with. -->
+            <p id="model-note" class="conn-note" role="status" hidden></p>
           </div>
         </div>
         <!-- Context counter: opens the context details (size, speed, Compact, compaction options). A dot marks when compacting would help. -->
@@ -100,6 +101,11 @@
               <label><input type="radio" name="think-mode" value="all" checked /> All turns</label>
               <label><input type="radio" name="think-mode" value="turn" /> Current turn only</label>
             </fieldset>
+          </div>
+          <!-- Starts over on the same connection and model. With a chat to lose, the first click asks again. -->
+          <div class="ctx-section ctx-compact">
+            <button type="button" id="new-session" class="clear-media" aria-describedby="new-session-hint">New Session</button>
+            <span id="new-session-hint" class="muted small" aria-live="polite"></span>
           </div>
         </div>
         <!-- One group pushed right, so the icons stay at the right edge together even when the bar wraps. -->

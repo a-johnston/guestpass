@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { capabilitiesFrom, streamChat, GenerationLoopError, isMissingRoute, chainError, chainRecovery, connectionLabel, effortsOf, effortLabel } from '../js/api.js';
+import { capabilitiesFrom, streamChat, listModels, GenerationLoopError, isMissingRoute, chainError, chainRecovery, connectionLabel, effortsOf, effortLabel } from '../js/api.js';
 
 test('connectionLabel: the model and which API carries the conversation', () => {
   assert.equal(connectionLabel({ model: 'qfn', dialect: 'responses', chain: true }), 'Connected to qfn using the stateful Responses API');
@@ -210,4 +210,12 @@ test('effortsOf: an unlisted or missing default falls back to medium, else the w
 
 test('effortLabel: "none" reads as Off; unknown names pass through', () => {
   assert.deepEqual(['none', 'xhigh', 'turbo'].map(effortLabel), ['Off', 'Extra high', 'turbo']);
+});
+
+test("a model's status comes from llama.cpp router mode's status object", async () => {
+  const data = [{ id: 'a', status: { value: 'loaded', args: ['llama-server'] } }, { id: 'b', status: 'loaded' }, { id: 'c' }];
+  await withFetch(() => Response.json({ data }), async () => {
+    const models = await listModels({ baseUrl: 'http://x/v1' });
+    assert.deepEqual(models.map((m) => m.status), ['loaded', null, null]);
+  });
 });

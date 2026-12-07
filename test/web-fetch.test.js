@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { runInNewContext } from 'node:vm';
-import { runWebFetch } from '../js/web-fetch.js';
+import { runWebFetch, clearWebSnapshots } from '../js/web-fetch.js';
 
 const url = 'https://example.com/data';
 const responseId = (output) => output.match(/^web-\d+/)?.[0];
@@ -152,4 +152,13 @@ test('invalid options and URLs fail before fetching; oldest response ids expire'
   for (let i = 0; i < 8; i++) last = responseId(await runWebFetch({ url }));
   assert.match(await runWebFetch({ id: first }), /^Error: unknown or expired/);
   assert.equal(body(await runWebFetch({ id: last })), 'data');
+});
+
+test('clearing saved web responses makes old IDs unreadable', async (t) => {
+  stubBrowser(t, () => new Response('data'));
+  const id = responseId(await runWebFetch({ url }));
+  assert.ok(id);
+  clearWebSnapshots();
+  assert.match(await runWebFetch({ id }), /^Error: unknown or expired/);
+  assert.notEqual(responseId(await runWebFetch({ url })), id);
 });

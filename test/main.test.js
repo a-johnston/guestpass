@@ -17,13 +17,13 @@ const source = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8').r
 const reply = (extra = {}) => ({ content: 'done', reasoning: '', toolCalls: [], usage: { total_tokens: 700 }, finishReason: 'stop', stored: false, ...extra });
 const node = () => ({
   hidden: false, dataset: {}, style: {}, children: [],
-  setAttribute() {}, querySelector: () => node(), addEventListener() {},
+  setAttribute() {}, querySelector: () => node(), addEventListener() {}, focus() {},
   classList: { contains: () => false, toggle() {} },
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); },
   append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
   replaceChildren(...children) { this.children = []; this.append(...children); },
 });
-function app(responses = [], onTool = null) {
+function app(responses = [], onTool = null, extra = {}) {
   const requests = [], notices = [], executed = [], views = [], restored = [], frames = new Map();
   const removeFrame = (id) => { frames.get(id)?.iframe.remove(); frames.delete(id); };
   let compactionRuns = 0;
@@ -32,21 +32,23 @@ function app(responses = [], onTool = null) {
     compactHistory: (...args) => { compactionRuns++; return compaction.compactHistory(...args); },
     document: { getElementById: node, createElement: node }, createPaneManager: () => ({ has: () => false, ids: () => [] }),
     createFrame: (id, html, options) => { removeFrame(id); const iframe = node(); frames.set(id, { iframe, html, options }); return iframe; },
-    getFrame: (id) => frames.get(id), removeFrame, structuredClone, AbortController, performance,
+    getFrame: (id) => frames.get(id), removeFrame, structuredClone, AbortController, AbortSignal, performance,
+    setTimeout: (...args) => setTimeout(...args), clearTimeout: (id) => clearTimeout(id), // late-bound: mock timers apply
     streamChat: async (req) => { requests.push(structuredClone(req.body)); const next = responses.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? await next(req) : next || reply(); },
     runTool: async (name, args, ui) => { executed.push(name); if (onTool) await onTool(name, args, executed.length, ui); return name === 'recall' ? ui.recall(JSON.parse(args)) : 'ran'; },
     notices, views, restored, node,
+    ...extra,
   });
   vm.runInContext(source + `
     setBusy = () => {}; followScroll = () => {}; addUserMessage = () => {};
     tray = { restore(parts) { restored.push(...parts); } };
     notice = (text) => { notices.push(text); return { append() {} }; };
     createAssistantView = () => {
-      const view = { extras: node(), update() {}, remove() {}, finish(p) { this.text = p.content; }, thinkingMs() { return 0; }, addToolCall() { return { done() {} }; }, fail(e) { throw e; } };
+      const view = { extras: node(), waiting() {}, update() {}, remove() {}, finish(p) { this.text = p.content; }, thinkingMs() { return 0; }, addToolCall() { return { done() {} }; }, fail(e) { throw e; } };
       views.push(view);
       return view;
     };
-    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, stop, selectModel, renderModelPicker, el };
+    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, stop, selectModel, renderModelPicker, renderModelNote, showWaiting, newSession, el };
   `, context);
   return { ...context.app, requests, notices, executed, views, restored, frames, get compactionRuns() { return compactionRuns; } };
 }
@@ -528,4 +530,68 @@ test('the model stays put while a reply runs', () => {
   const a = withModels(app()); a.state.busy = true;
   a.selectModel('b');
   assert.equal(a.state.cfg.model, 'a');
+});
+test('the model note warns of the load and the resend only while a switch is pending', async () => {
+  const a = withModels(app()); a.state.lastModel = 'a';
+  a.renderModelNote();
+  assert.equal(a.el.modelNote.hidden, true, 'the model the server has');
+  a.selectModel('b'); a.renderModelNote();
+  assert.equal(a.el.modelNote.hidden, false);
+  assert.equal(a.el.modelNote.textContent, 'Your next message will wait while the server loads b.');
+  a.state.messages = [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'yo' }, { role: 'user', content: 'more' }];
+  a.state.context.used = 12345; a.renderModelNote();
+  assert.equal(a.el.modelNote.textContent, 'Your next message will wait while the server loads b and reprocesses the chat so far (~12.3k tokens).');
+  a.selectModel('a'); a.renderModelNote();
+  assert.equal(a.el.modelNote.hidden, true, 'switched back before sending');
+  a.selectModel('b');
+  await a.runTurn();
+  assert.deepEqual([a.state.lastModel, a.el.modelNote.hidden], ['b', true], 'b answered: it is loaded now');
+});
+test('a waiting request says what it waits on: a switch, then the load and the prompt from the model status', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const statuses = ['loading', 'loading', 'loaded'];
+  let polls = 0;
+  const a = withModels(app([], null, { listModels: async () => { polls++; return [{ id: 'b', status: statuses.shift() }]; } }));
+  a.state.lastModel = 'a';
+  a.state.models[1].status = 'unloaded';
+  const shown = [];
+  const view = { waiting: (text) => shown.push(text) };
+  a.showWaiting(view, 'a');
+  assert.deepEqual(shown, [], 'already loaded, and no status to poll');
+  const stop = a.showWaiting(view, 'b');
+  assert.deepEqual(shown, ['Switching to b…']);
+  t.mock.timers.tick(500); await flush();
+  assert.equal(shown.at(-1), 'Loading b…');
+  for (let i = 0; i < 4; i++) { t.mock.timers.tick(1000); await flush(); }
+  assert.equal(shown.at(-1), 'Reading the prompt…');
+  assert.equal(polls, 3, 'loaded: no more polls');
+  stop();
+  const stopEarly = a.showWaiting(view, 'b');
+  stopEarly();
+  t.mock.timers.tick(5000); await flush();
+  assert.equal(polls, 3, 'first output before the first poll: never polled');
+});
+test('New Session starts over on the same connection, model and learned limits', () => {
+  let cleared = 0, reset = 0, clearedWeb = 0;
+  const a = withModels(app([], null, {
+    createPaneManager: () => ({ clear() { cleared++; }, count: 0 }),
+    resetFrames: () => { reset++; },
+    clearWebSnapshots: () => { clearedWeb++; },
+  }));
+  a.state.messages = [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'yo' }];
+  a.adoptCompaction('quiet');
+  a.state.chainHead = { id: 'resp_1', sent: 2, held: 10 };
+  a.state.context.used = 500; a.state.context.max = 8000;
+  a.state.toolImages = false;
+  a.state.modelsUsed.add('a');
+  a.state.inline.set('w', {}); a.state.mirrors.set('w', 'w-pane'); a.state.drafts.set('draft', {});
+  a.newSession();
+  assert.deepEqual([a.state.messages.length, a.state.compaction, a.state.chainHead, a.state.context.used], [0, null, null, null]);
+  assert.deepEqual([a.state.modelsUsed.size, a.state.inline.size, a.state.mirrors.size, a.state.drafts.size], [0, 0, 0, 0]);
+  assert.deepEqual([cleared, reset, clearedWeb], [1, 1, 1]);
+  assert.deepEqual([a.state.cfg.model, a.state.effort, a.state.context.max, a.state.toolImages], ['a', 'medium', 8000, false]);
+  a.state.busy = true; a.state.messages = [{ role: 'user', content: 'hi' }];
+  a.newSession();
+  assert.equal(a.state.messages.length, 1, 'not while a reply runs');
 });

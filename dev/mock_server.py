@@ -24,7 +24,9 @@ History tool-call arguments must always be valid JSON (otherwise HTTP 400).
 /models reports mock-1 (meta.n_ctx 8192, reasoning efforts like llm-launcher's) and mock-2
 (context_length 32768, text only, no efforts); --one-model lists only mock-1. Like chat-bridge, a
 model can't change within a stored chain, and an effort mock-1 doesn't list is a 400. The echo
-reply shows the model and effort it got. With stream_options.include_usage, a rough token count
+reply shows the model and effort it got. --load-seconds N reports each model's status as llama.cpp's
+router mode does (mock-1 starts loaded); a request for another model loads it for N seconds, then
+spends a third as long rereading the prompt. With stream_options.include_usage, a rough token count
 is sent OpenAI-style (a final chunk with empty choices).
 
 Scripted behaviour, keyed off the last user message:
@@ -175,6 +177,9 @@ class Handler(BaseHTTPRequestHandler):
     forget_every = 0
     hide_ctx = False
     ctx_limit = 0
+    load_seconds = 0.0
+    loaded_model = "mock-1"  # with --load-seconds; None while a load runs
+    loading_model = None
     usage = None
     dialect = "chat"
     # /v1/responses state, shared by all request threads.
@@ -231,6 +236,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.no_caps:
             mock2["architecture"] = {"input_modalities": ["text"]}
         data = [mock1] if self.one_model else [mock1, mock2]
+        if self.load_seconds:
+            for m in data:
+                m["status"] = {"value": "loading" if m["id"] == Handler.loading_model
+                               else "loaded" if m["id"] == Handler.loaded_model else "unloaded"}
         body = json.dumps({"object": "list", "data": data}).encode()
         self.send_response(200)
         self.cors()
@@ -278,6 +287,7 @@ class Handler(BaseHTTPRequestHandler):
                                type="invalid_request_error", param="reasoning.effort")
         if not responses:
             self.dialect = "chat"
+            self.load()
             return self.serve(items, req, req.get("stream_options") or {})
 
         history = []
@@ -301,7 +311,21 @@ class Handler(BaseHTTPRequestHandler):
         self.prev = prev
         self.history = history
         self.response_id = f"resp_{next(self.response_ids)}"
+        self.load()
         self.serve(system + history, req, {"include_usage": True})
+
+    def load(self):
+        """--load-seconds: swap in the requested model, then reread the whole prompt."""
+        if not self.load_seconds:
+            return
+        with self.lock:
+            if Handler.loaded_model == self.model:
+                return
+            Handler.loaded_model, Handler.loading_model = None, self.model
+        time.sleep(self.load_seconds)
+        with self.lock:
+            Handler.loaded_model, Handler.loading_model = self.model, None
+        time.sleep(self.load_seconds / 3)
 
     def serve(self, msgs, req, stream_options):
         """Checks the rejection flags, then streams a scripted reply in the request's dialect."""
@@ -600,6 +624,7 @@ if __name__ == "__main__":
     ap.add_argument("--forget-every", type=int, default=0, metavar="N", help="every Nth chained request: not found")
     ap.add_argument("--hide-ctx", action="store_true", help="omit the context window from /models and /props")
     ap.add_argument("--ctx-limit", type=int, default=0, metavar="N", help="cut off a tool call at N rough prompt tokens")
+    ap.add_argument("--load-seconds", type=float, default=0.0, metavar="N", help="report model status; switching models loads for N s")
     a = ap.parse_args()
     Handler.key = a.key
     Handler.no_tools = a.no_tools
@@ -616,5 +641,6 @@ if __name__ == "__main__":
     Handler.forget_every = a.forget_every
     Handler.hide_ctx = a.hide_ctx
     Handler.ctx_limit = a.ctx_limit
+    Handler.load_seconds = a.load_seconds
     print(f"mock server on http://localhost:{a.port}/v1" + (f" (key: {a.key})" if a.key else ""))
     ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()

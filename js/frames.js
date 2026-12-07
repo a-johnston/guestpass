@@ -101,6 +101,12 @@ export function removeFrame(id) {
   frames.delete(id);
 }
 
+/** Removes every frame and empties the shared store, for a new session. */
+export function resetFrames() {
+  [...frames.keys()].forEach(removeFrame);
+  for (const key of Object.keys(kvStore)) delete kvStore[key];
+}
+
 /** Waits for the frame to finish loading (or time out), then a short quiet period for async errors. */
 export async function settle(id, { timeout = 5000, quiet = 700 } = {}) {
   const f = frames.get(id);

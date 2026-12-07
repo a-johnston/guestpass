@@ -42,6 +42,8 @@ export async function listModels({ baseUrl, apiKey, signal }) {
       // OpenRouter-style, also reported by basalt: ["text", "image", …]
       inputModalities: Array.isArray(m.architecture?.input_modalities) ? m.architecture.input_modalities : null,
       effort: effortsOf(m),
+      // llama.cpp's router mode, and llm-launcher's bridge: "loaded", "loading", "unloaded", …
+      status: typeof m.status?.value === 'string' ? m.status.value : null,
     }))
     .filter((m) => m.id);
 }

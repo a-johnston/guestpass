@@ -8,6 +8,11 @@ const SEARCH_TIMEOUT_MS = 1500;
 const snapshots = new Map();
 let nextId = 0;
 
+/** Drops saved responses so they can't be read by a new chat. */
+export function clearWebSnapshots() {
+  snapshots.clear();
+}
+
 export async function runWebFetch(args) {
   const { url, id, find, flags, offset = 0, length = PAGE_CHARS } = args ?? {};
   if ((url == null) === (id == null)) return 'Error: supply exactly one of url or id.';

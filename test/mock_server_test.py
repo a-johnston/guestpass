@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -119,6 +120,23 @@ class MockServerTest(unittest.TestCase):
         with caught.exception as error:
             self.assertIn('Cannot change models', error.read().decode())
         self.assertIn('response.completed', self.request('/v1/responses', {'model': 'mock-1', 'previous_response_id': rid, 'input': []}))
+
+
+    def test_switching_models_loads_like_router_mode(self):
+        status = lambda: {m['id']: m['status']['value'] for m in json.loads(self.request('/v1/models'))['data']}
+        mock.Handler.load_seconds = 0.3
+        try:
+            self.assertEqual(status(), {'mock-1': 'loaded', 'mock-2': 'unloaded'})
+            switch = threading.Thread(target=self.request, args=(
+                '/v1/chat/completions', {'model': 'mock-2', 'messages': [{'role': 'user', 'content': 'hi'}]}))
+            switch.start()
+            time.sleep(0.1)
+            self.assertEqual(status(), {'mock-1': 'unloaded', 'mock-2': 'loading'})
+            switch.join()
+            self.assertEqual(status(), {'mock-1': 'unloaded', 'mock-2': 'loaded'})
+        finally:
+            mock.Handler.load_seconds = 0
+            mock.Handler.loaded_model = 'mock-1'
 
 
 if __name__ == '__main__':
