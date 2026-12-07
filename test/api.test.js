@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { capabilitiesFrom, streamChat, isMissingRoute, chainError, chainRecovery, connectionLabel, effortsOf, effortLabel } from '../js/api.js';
+import { capabilitiesFrom, streamChat, GenerationLoopError, isMissingRoute, chainError, chainRecovery, connectionLabel, effortsOf, effortLabel } from '../js/api.js';
 
 test('connectionLabel: the model and which API carries the conversation', () => {
   assert.equal(connectionLabel({ model: 'qfn', dialect: 'responses', chain: true }), 'Connected to qfn using the stateful Responses API');
@@ -102,6 +102,61 @@ test('streamChat chat dialect is unchanged', async () => {
     assert.ok(calls[0].url.endsWith('/chat/completions'));
     assert.equal(JSON.parse(calls[0].init.body).stream, true);
     assert.equal(r.content, 'hi');
+  });
+});
+
+const repeatedText = 'The frontend should stop only after three matching copies of the same block in the stream. ';
+const chatDelta = (delta, finish_reason) => ({ choices: [{ delta, finish_reason }] });
+
+for (const dialect of ['chat', 'responses']) {
+  for (const field of ['content', 'reasoning']) {
+    test(`streamChat cancels ${dialect} ${field} loops before processing another event`, async () => {
+      const event = (delta) => dialect === 'chat'
+        ? chatDelta({ [field === 'content' ? 'content' : 'reasoning_content']: delta })
+        : { type: field === 'content' ? 'response.output_text.delta' : 'response.reasoning_text.delta', delta };
+      const first = repeatedText.repeat(2) + repeatedText.slice(0, 15);
+      const second = repeatedText.slice(15) + repeatedText.slice(0, 24);
+      const data = [event(first), event(second), event('Should not be shown.'), { type: 'error', error: { message: 'Too late' } }]
+        .map((e) => `data: ${JSON.stringify(e)}\n\n`).join('');
+      let cancelled = false;
+      const body = new ReadableStream({
+        start(controller) { controller.enqueue(new TextEncoder().encode(data)); },
+        cancel() { cancelled = true; },
+      });
+      const updates = [];
+      await withFetch(() => new Response(body, { headers: { 'content-type': 'text/event-stream' } }), async () => {
+        await assert.rejects(streamChat({ baseUrl: 'http://x/v1', body: {}, dialect, onUpdate: (p) => updates.push(p[field]) }), GenerationLoopError);
+      });
+      assert.equal(cancelled, true);
+      assert.equal(body.locked, false);
+      assert.deepEqual(updates, [first, first + second]);
+    });
+  }
+}
+
+test('streamChat checks answer and reasoning separately and ignores tool arguments', async () => {
+  const chunks = [
+    chatDelta({ reasoning_content: repeatedText.repeat(2) }),
+    chatDelta({ content: repeatedText.repeat(2) }),
+    chatDelta({ tool_calls: [{ index: 0, id: 'call_1', function: { name: 'inline', arguments: repeatedText.repeat(3) } }] }),
+    chatDelta({}, 'tool_calls'),
+  ];
+  const data = chunks.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('');
+  await withFetch(() => new Response(data, { headers: { 'content-type': 'text/event-stream' } }), async () => {
+    const r = await streamChat({ baseUrl: 'http://x/v1', body: {} });
+    assert.equal(r.finishReason, 'tool_calls');
+    assert.equal(r.content, repeatedText.repeat(2));
+    assert.equal(r.reasoning, repeatedText.repeat(2));
+    assert.equal(r.toolCalls[0].function.arguments, repeatedText.repeat(3));
+  });
+});
+
+test('streamChat does not interrupt an already completed reply', async () => {
+  const text = repeatedText.repeat(3);
+  const data = sse([{ type: 'response.completed', response: { output: [{ type: 'message', content: [{ type: 'output_text', text }] }] } }]);
+  await withFetch(() => new Response(data, { headers: { 'content-type': 'text/event-stream' } }), async () => {
+    const r = await streamChat({ baseUrl: 'http://x/v1', body: {}, dialect: 'responses' });
+    assert.equal(r.content, text);
   });
 });
 

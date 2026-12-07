@@ -1,5 +1,5 @@
 import { readShareFromHash, normalizeBaseUrl, buildShareLink } from './config.js';
-import { listModels, streamChat, fetchProps, fetchStatus, capabilitiesFrom, chainRecovery, connectionLabel, effortLabel } from './api.js';
+import { listModels, streamChat, GenerationLoopError, fetchProps, fetchStatus, capabilitiesFrom, chainRecovery, connectionLabel, effortLabel } from './api.js';
 import { toolDefs, TOOL_SYSTEM_HINT, RENDER_TOOLS, runTool, sanitizeId } from './tools.js';
 import { createFrame, removeFrame, getFrame } from './frames.js';
 import { createPaneManager } from './panes.js';
@@ -15,6 +15,8 @@ import { compactHistory, shouldCompact, learnWindow, COMPACTION } from './compac
 import { runRecall } from './recall.js';
 
 const MAX_TOOL_ROUNDS = 25; // granular tools (edit/read) take more rounds; Continue resumes past it
+const MAX_CONSECUTIVE_LOOPS = 3; // the original loop plus two automatic retries
+const LOOP_RECOVERY_PROMPT = 'Harness: Looping detected; the previous response was cut off. Continue the task without repeating the previous text.';
 
 /** One-click prompts on the empty chat; each exercises a different part of the tool set. */
 const STARTER_PROMPTS = [
@@ -728,6 +730,7 @@ async function runTurn() {
   setBusy(true);
   state.stopRequested = false;
   let rounds = 0;
+  let consecutiveLoops = 0;
   let continuedAtLimit = false; // one recovery per run prevents a no-progress retry loop
   // Only present the versions explicitly approved in this run, after a complete final reply.
   const publications = new Map();
@@ -789,13 +792,27 @@ async function runTurn() {
         });
       } catch (e) {
         state.stream = null;
-        if (e.name === 'AbortError') {
+        const looped = e instanceof GenerationLoopError;
+        if (looped || e.name === 'AbortError') {
           // Keep what was said so far; half-streamed tool calls are dropped.
           const kept = { content: partial?.content || '', reasoning: partial?.reasoning || '', toolCalls: [], finishReason: null };
           if (kept.content || kept.reasoning) view.finish(kept, { stopped: true });
           else view.remove();
           if (kept.content) state.messages.push(withThinking({ role: 'assistant', content: kept.content }, kept.reasoning, view));
-          if (state.interrupt && !state.stopRequested) { publications.clear(); continue; }
+          if (looped && !state.stopRequested) {
+            if (++consecutiveLoops < MAX_CONSECUTIVE_LOOPS) {
+              pushUser(LOOP_RECOVERY_PROMPT);
+              rounds--; // an interrupted reply doesn't count as a tool round
+              continue;
+            }
+            state.stopRequested = true; // like Stop, return queued messages to the composer
+            notice(`Stopped after ${consecutiveLoops} consecutive replies looped. Automatic recovery didn't work. Send a message to continue.`, 'warn');
+          }
+          if (state.interrupt && !state.stopRequested) {
+            consecutiveLoops = 0;
+            publications.clear();
+            continue;
+          }
           return;
         }
         // Retried silently on another path: chat completions, or the full history.
@@ -827,6 +844,7 @@ async function runTurn() {
         return;
       }
       state.stream = null;
+      consecutiveLoops = 0;
       if (body.model) state.modelsUsed.add(body.model);
       if (result.usage) {
         const u = result.usage;

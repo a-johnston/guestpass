@@ -10,7 +10,7 @@ import { assertWireHistory } from './helpers/history.js';
 import { runRecall } from '../js/recall.js';
 import { buildResponsesBody } from '../js/responses.js';
 import { fallbackFor } from '../js/fallbacks.js';
-import { chainRecovery, connectionLabel, capabilitiesFrom, effortLabel } from '../js/api.js';
+import { chainRecovery, connectionLabel, capabilitiesFrom, effortLabel, GenerationLoopError } from '../js/api.js';
 globalThis.window ??= { addEventListener() {} };
 const tools = await import('../js/tools.js');
 const source = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace(/\ninit\(\);\s*$/, '');
@@ -24,30 +24,31 @@ const node = () => ({
   replaceChildren(...children) { this.children = []; this.append(...children); },
 });
 function app(responses = [], onTool = null) {
-  const requests = [], notices = [], executed = [], views = [], frames = new Map();
+  const requests = [], notices = [], executed = [], views = [], restored = [], frames = new Map();
   const removeFrame = (id) => { frames.get(id)?.iframe.remove(); frames.delete(id); };
   let compactionRuns = 0;
   const context = vm.createContext({
-    ...content, ...compaction, ...items, ...tools, runRecall, buildResponsesBody, fallbackFor, chainRecovery, connectionLabel, capabilitiesFrom, effortLabel,
+    ...content, ...compaction, ...items, ...tools, runRecall, buildResponsesBody, fallbackFor, chainRecovery, connectionLabel, capabilitiesFrom, effortLabel, GenerationLoopError,
     compactHistory: (...args) => { compactionRuns++; return compaction.compactHistory(...args); },
     document: { getElementById: node, createElement: node }, createPaneManager: () => ({ has: () => false, ids: () => [] }),
     createFrame: (id, html, options) => { removeFrame(id); const iframe = node(); frames.set(id, { iframe, html, options }); return iframe; },
     getFrame: (id) => frames.get(id), removeFrame, structuredClone, AbortController, performance,
-    streamChat: async (req) => { requests.push(structuredClone(req.body)); const next = responses.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? await next() : next || reply(); },
+    streamChat: async (req) => { requests.push(structuredClone(req.body)); const next = responses.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? await next(req) : next || reply(); },
     runTool: async (name, args, ui) => { executed.push(name); if (onTool) await onTool(name, args, executed.length, ui); return name === 'recall' ? ui.recall(JSON.parse(args)) : 'ran'; },
-    notices, views, node,
+    notices, views, restored, node,
   });
   vm.runInContext(source + `
     setBusy = () => {}; followScroll = () => {}; addUserMessage = () => {};
+    tray = { restore(parts) { restored.push(...parts); } };
     notice = (text) => { notices.push(text); return { append() {} }; };
     createAssistantView = () => {
       const view = { extras: node(), update() {}, remove() {}, finish(p) { this.text = p.content; }, thinkingMs() { return 0; }, addToolCall() { return { done() {} }; }, fail(e) { throw e; } };
       views.push(view);
       return view;
     };
-    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, selectModel, renderModelPicker, el };
+    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, stop, selectModel, renderModelPicker, el };
   `, context);
-  return { ...context.app, requests, notices, executed, views, frames, get compactionRuns() { return compactionRuns; } };
+  return { ...context.app, requests, notices, executed, views, restored, frames, get compactionRuns() { return compactionRuns; } };
 }
 const history = () => [{ role: 'user', content: 'go' }, ...Array.from({ length: 10 }, () => ({ role: 'assistant', content: '', reasoning: 'First. ' + 'x'.repeat(3900) + '. Last.' }))];
 
@@ -108,6 +109,80 @@ test('unfinished replies and invalidated publications never show a draft', async
     await a.runTurn();
     assert.equal(a.state.inline.size, 0, 'an unrelated later reply does not revive the publication');
   }
+});
+
+const loopPartial = { ...withTool('inline', widget), content: 'Partial answer', reasoning: 'Some thinking' };
+const loopReply = ({ onUpdate }) => {
+  onUpdate(loopPartial);
+  throw new GenerationLoopError();
+};
+
+test('a loop keeps partial text, drops unfinished calls, and resumes with a Harness message', async () => {
+  const a = app([loopReply, reply({ content: 'Continuing.' })]);
+  a.pushUser('Start the task');
+  await a.runTurn();
+  assert.equal(a.requests.length, 2);
+  const recovery = a.requests[1].input;
+  assert.equal(recovery.at(-1).role, 'user');
+  assert.match(recovery.at(-1).content[0].text, /^Harness: Looping detected;.*Continue the task/);
+  assert.ok(!recovery.some((item) => item.type === 'function_call'));
+  assert.equal(a.views[0].text, loopPartial.content);
+  assert.equal(a.state.messages[1].content, loopPartial.content);
+  assert.equal(a.state.messages[1].reasoning, loopPartial.reasoning);
+  assert.equal(a.executed.length, 0);
+  assert.equal(a.views.at(-1).text, 'Continuing.');
+});
+
+test('three consecutive loops stop automatic recovery and return the queue to the user', async () => {
+  const followUp = 'Please continue the task.';
+  const part = { type: 'text', text: 'queued attachment' };
+  const a = app([
+    loopReply, loopReply,
+    (req) => {
+      a.state.queue.push({ text: followUp, parts: [part], el: node() });
+      loopReply(req);
+    },
+    loopReply, reply({ content: 'Continuing.' }),
+  ]);
+  a.state.api.dialect = 'chat';
+  a.pushUser('Start the task');
+  await a.runTurn();
+  assert.equal(a.requests.length, 3, 'two automatic retries and no fourth request');
+  assert.equal(a.requests[2].messages.filter((m) => m.role === 'user' && m.content.startsWith('Harness:')).length, 2);
+  assert.match(a.notices.at(-1), /3 consecutive replies looped.*Send a message to continue/);
+  assert.equal(a.state.stream, null);
+  assert.equal(a.state.queue.length, 0);
+  assert.equal(a.el.prompt.value, followUp);
+  assert.deepEqual(a.restored, [part]);
+  a.pushUser(a.el.prompt.value);
+  await a.runTurn();
+  assert.equal(a.requests.length, 5, 'a user follow-up starts a fresh recovery budget');
+  assert.equal(a.views.at(-1).text, 'Continuing.');
+});
+
+test('successful tool rounds reset the loop streak and automatic recovery keeps approved drafts', async () => {
+  const a = app([
+    loopReply, loopReply, withTool('inline', widget), withTool('publish', widget),
+    loopReply, loopReply,
+    () => {
+      assert.equal(a.state.inline.size, 0, 'the draft is kept hidden until a complete reply');
+      return reply();
+    },
+  ], draftTool);
+  a.pushUser('Make a widget');
+  await a.runTurn();
+  assert.equal(a.requests.length, 7);
+  assert.deepEqual(a.executed, ['inline', 'publish']);
+  assert.equal(a.state.inline.size, 1);
+});
+
+test('manual Stop during a recovery attempt does not trigger another reply', async () => {
+  const a = app([loopReply, ({ signal }) => { a.stop(); signal.throwIfAborted(); }]);
+  a.pushUser('Start the task');
+  await a.runTurn();
+  assert.equal(a.requests.length, 2);
+  assert.equal(a.state.stopRequested, true);
+  assert.equal(a.notices.length, 0);
 });
 
 test('sendable history only grows between frozen compactions', () => {

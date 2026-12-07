@@ -1,6 +1,6 @@
 // Minimal client for an OpenAI-compatible API: the model list, and replies streamed from either
 // the Responses API or chat completions (the "dialect"), plus classifiers for their errors.
-import { createSSEParser, createAccumulator, createResponsesAccumulator } from './stream.js';
+import { createSSEParser, createAccumulator, createResponsesAccumulator, hasTextLoop } from './stream.js';
 
 function headers(apiKey) {
   const h = { 'Content-Type': 'application/json' };
@@ -179,12 +179,17 @@ export function connectionLabel({ model, dialect, chain }) {
   return `Connected${model ? ` to ${model}` : ''} using the ${api}`;
 }
 
+export class GenerationLoopError extends Error {
+  name = 'GenerationLoopError';
+}
+
 /**
  * Streams one reply. dialect 'chat' posts to /chat/completions; 'responses' posts `body` as is
  * to /responses. onUpdate receives the partial accumulated reply ({content, reasoning,
  * toolCalls, …}) as it arrives. Resolves to the final reply; for 'responses' it also carries
  * responseId and stored. HTTP errors carry status, any API error code and parameter, and apiError
- * (the body was a JSON error object, i.e. the route exists).
+ * (the body was a JSON error object, i.e. the route exists). A detected text loop cancels the
+ * stream and throws GenerationLoopError after delivering the last partial reply.
  */
 export async function streamChat({ baseUrl, apiKey, body, signal, onUpdate, dialect = 'chat' }) {
   const responses = dialect === 'responses';
@@ -225,20 +230,36 @@ export async function streamChat({ baseUrl, apiKey, body, signal, onUpdate, dial
     return acc.result();
   }
 
+  let contentLength = 0, reasoningLength = 0;
   const parser = createSSEParser((data) => {
     let chunk;
     try { chunk = JSON.parse(data); } catch { return; } // non-JSON keepalives etc.
     acc.apply(chunk);
-    onUpdate?.(acc.result());
+    const partial = acc.result();
+    onUpdate?.(partial);
+    if (!partial.finishReason && (
+      (partial.content.length > contentLength && hasTextLoop(partial.content)) ||
+      (partial.reasoning.length > reasoningLength && hasTextLoop(partial.reasoning))
+    )) throw new GenerationLoopError('Stopped because the model was repeating itself.');
+    contentLength = partial.content.length;
+    reasoningLength = partial.reasoning.length;
   });
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    parser.push(decoder.decode(value, { stream: true }));
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parser.push(decoder.decode(value, { stream: true }));
+    }
+    parser.push(decoder.decode());
+    parser.end();
+    return acc.result();
+  } catch (e) {
+    // Throwing leaves any later events in this chunk unprocessed. Cancel fetch's body as well.
+    reader.cancel().catch(() => {});
+    throw e;
+  } finally {
+    reader.releaseLock();
   }
-  parser.push(decoder.decode());
-  parser.end();
-  return acc.result();
 }

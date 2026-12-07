@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSSEParser, createAccumulator, createResponsesAccumulator } from '../js/stream.js';
+import { createSSEParser, createAccumulator, createResponsesAccumulator, hasTextLoop } from '../js/stream.js';
 
 function collect(chunks) {
   const out = [];
@@ -20,6 +20,37 @@ test('SSE parser handles CRLF, comments, [DONE], and missing space after colon',
 
 test('SSE parser flushes a final line with no trailing newline', () => {
   assert.deepEqual(collect(['data: {"z":0}']), ['{"z":0}']);
+});
+
+test('text loop detection finds three consecutive copies even partway into another', () => {
+  const text = 'The House article is 61.8 KB of text — too much to stream whole, so let me extract the nationally relevant parts (overall seat changes, Texas, key races) and pull the Senate and gubernatorial articles\' key sections.';
+  const loop = text + '\n\n';
+  const variants = Array.from({ length: 6 }, (_, i) => loop.replace('61.8', `70.${i}`)).join('');
+  assert.equal(hasTextLoop(variants + loop.repeat(2)), false);
+  assert.equal(hasTextLoop(variants + loop.repeat(3)), true);
+  const unique = variants + loop.repeat(3) + loop.replace('61.8', '62.8');
+  assert.equal(hasTextLoop(unique), false);
+  assert.equal(hasTextLoop(unique + loop.repeat(3) + 'The House article is 61.8'), true);
+});
+
+test('text loop detection folds whitespace but requires exact, adjacent blocks', () => {
+  const block = 'The frontend should stop only after three matching copies of the same block in the stream. ';
+  assert.equal(hasTextLoop(block + block.replaceAll(' ', '\t\n') + block), true);
+  assert.equal(hasTextLoop(block + block.toLowerCase() + block), false);
+  assert.equal(hasTextLoop(block + 'Different text. ' + block + 'Different again. ' + block), false);
+  // The final 12 characters match at equal intervals, but the blocks differ.
+  assert.equal(hasTextLoop(block + block.replace('stop', 'wait') + block), false);
+});
+
+test('text loop detection requires a period of at least 80 within the last 1000 characters', () => {
+  const block = (n) => 'x'.repeat(n - 1) + '!';
+  assert.equal(hasTextLoop(block(79).repeat(5)), false);
+  assert.equal(hasTextLoop('-'.repeat(1000)), false);
+  assert.equal(hasTextLoop(' \n'.repeat(500)), false);
+  assert.equal(hasTextLoop(block(80).repeat(3)), true);
+  assert.equal(hasTextLoop(block(333).repeat(3)), true);
+  assert.equal(hasTextLoop(block(334).repeat(3)), false);
+  assert.equal(hasTextLoop(block(80).repeat(3) + block(334) + '?'.repeat(750)), false);
 });
 
 const delta = (d, finish = null) => ({ choices: [{ index: 0, delta: d, finish_reason: finish }] });

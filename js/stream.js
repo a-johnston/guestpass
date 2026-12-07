@@ -28,6 +28,32 @@ export function createSSEParser(onData) {
   };
 }
 
+const LOOP_WINDOW = 1000;
+const MIN_PERIOD = 80;
+const ANCHOR_LENGTH = 12;
+
+/** Three adjacent copies at the tail, without assuming a sentence or delta boundary. */
+export function hasTextLoop(text) {
+  if (text.length < 3 * MIN_PERIOD) return false;
+  const tail = text.slice(-LOOP_WINDOW).replace(/\s+/g, ' ');
+  const end = tail.length;
+  if (end < 3 * MIN_PERIOD) return false;
+
+  // Look for earlier copies of the suffix to find candidate gaps; verify the full blocks.
+  const anchorStart = end - ANCHOR_LENGTH;
+  const anchor = tail.slice(anchorStart);
+  const earliest = anchorStart - Math.floor(end / 3);
+  for (let at = tail.lastIndexOf(anchor, anchorStart - MIN_PERIOD); at >= earliest;
+    at = tail.lastIndexOf(anchor, at - 1)) {
+    const period = anchorStart - at;
+    const block = tail.slice(end - period);
+    if (tail.startsWith(block, end - 2 * period) && tail.startsWith(block, end - 3 * period) &&
+        // Don't mistake a shorter unit (e.g. a Markdown ruler) for a long repeat.
+        (block + block).indexOf(block, 1) === period) return true;
+  }
+  return false;
+}
+
 export function createAccumulator() {
   let content = '';
   let reasoning = '';
