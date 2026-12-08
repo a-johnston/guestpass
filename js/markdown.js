@@ -1,6 +1,6 @@
 // Markdown → sanitized HTML for chat messages.
-import { marked } from '../vendor/marked.esm.min.js';
-import DOMPurify from '../vendor/purify.es.min.mjs';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 
 marked.setOptions({ gfm: true, breaks: false });
 
@@ -14,11 +14,11 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 const RUNNABLE = new Set(['html', 'svg', 'xml']);
 const LABELLED = 'pre > code[class*="language-"]';
 
-// highlight.js is about a quarter of the page's script, and only labelled code blocks use it,
-// so it stays off the initial load. A failed fetch is forgotten so a later block can retry.
+// Only labelled code blocks use highlight.js, so keep its browser build off the initial load.
+// A failed load is forgotten so a later block can retry.
 let hljsLoad = null;
 function loadHljs() {
-  hljsLoad ??= import('../vendor/highlight.min.js').then(({ default: hljs }) => {
+  hljsLoad ??= import('@highlightjs/cdn-assets/es/highlight.min.js').then(({ default: hljs }) => {
     hljs.configure({ ignoreUnescapedHTML: true });
     return hljs;
   }, (e) => {

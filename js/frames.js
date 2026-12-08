@@ -137,7 +137,7 @@ export async function patchFrame(id, data) {
 }
 
 const SCREENSHOT_TIMEOUT_MS = 10000;
-let rasterizer = null; // vendor/html-to-image.js source, fetched once and posted with each request
+let rasterizer = null; // html-to-image script text, fetched once and posted with each request
 
 /**
  * Renders the frame's page to a PNG inside the frame (the parent can't read a sandboxed frame's
@@ -149,7 +149,7 @@ export async function captureFrame(id, { viewport }) {
   if (!f) return { ok: false, error: `no widget or pane with id "${id}"` };
   let lib;
   try {
-    rasterizer ??= fetch(new URL('../vendor/html-to-image.js', import.meta.url)).then((r) => {
+    rasterizer ??= fetch(new URL('./html-to-image.js', import.meta.url)).then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return r.text();
     });
