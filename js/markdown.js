@@ -4,12 +4,18 @@ import DOMPurify from 'dompurify';
 
 marked.setOptions({ gfm: true, breaks: false });
 
-DOMPurify.addHook('afterSanitizeAttributes', (node) => {
-  if (node.tagName === 'A' && node.getAttribute('href')) {
-    node.setAttribute('target', '_blank');
-    node.setAttribute('rel', 'noopener noreferrer');
-  }
-});
+let purifier;
+function getPurifier() {
+  if (purifier) return purifier;
+  purifier = DOMPurify(window);
+  purifier.addHook('afterSanitizeAttributes', (node) => {
+    if (node.tagName === 'A' && node.getAttribute('href')) {
+      node.setAttribute('target', '_blank');
+      node.setAttribute('rel', 'noopener noreferrer');
+    }
+  });
+  return purifier;
+}
 
 const RUNNABLE = new Set(['html', 'svg', 'xml']);
 const LABELLED = 'pre > code[class*="language-"]';
@@ -39,7 +45,7 @@ function loadHljs() {
  * auto-detection guesses wrong often enough to be worse than no colour.
  */
 export function renderMarkdown(el, text, { final = false, decorate } = {}) {
-  el.innerHTML = DOMPurify.sanitize(marked.parse(text || ''), { FORBID_TAGS: ['style'], FORBID_ATTR: ['style'] });
+  el.innerHTML = getPurifier().sanitize(marked.parse(text || ''), { FORBID_TAGS: ['style'], FORBID_ATTR: ['style'] });
   if (!final) {
     if (el.querySelector(LABELLED)) loadHljs().catch(() => {});
     return;

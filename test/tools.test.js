@@ -1,9 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-
-// frames.js listens for frame messages at import; tools.js only needs that to not throw here.
-globalThis.window ??= { addEventListener() {} };
-const { runTool, TOOL_DEFS } = await import('../js/tools.js');
+import { runTool, toolDefs, TOOL_DEFS, RENDER_TOOLS } from '../js/tools.js';
+import { createFrame, getFrame, removeFrame } from '../js/frames.js';
 
 test('recall definition and dispatch', async () => {
   const def = TOOL_DEFS.find((d) => d.function.name === 'recall')?.function;
@@ -14,7 +12,6 @@ test('recall definition and dispatch', async () => {
 });
 
 test('web_fetch is offered without vision and dispatches separately from widgets', async () => {
-  const { toolDefs, RENDER_TOOLS } = await import('../js/tools.js');
   assert.ok(toolDefs({ vision: false }).some((d) => d.function.name === 'web_fetch'));
   assert.equal(RENDER_TOOLS.has('web_fetch'), false);
   assert.match(await runTool('web_fetch', '{"id":"not-a-response"}', {}), /unknown or expired web response id/);
@@ -87,9 +84,9 @@ test('inline without a usable id is refused instead of getting a made-up one', a
 });
 
 test('read_console says whether a silent page has loaded, and whether it has logged errors', async () => {
-  const { createFrame, getFrame, removeFrame } = await import('../js/frames.js');
-  const had = globalThis.document;
+  const { document, window } = globalThis;
   globalThis.document = { createElement: () => ({ setAttribute() {}, remove() {} }) };
+  globalThis.window = { addEventListener() {} };
   try {
     createFrame('quiet', '<p>hi</p>');
     const f = getFrame('quiet');
@@ -101,6 +98,6 @@ test('read_console says whether a silent page has loaded, and whether it has log
     assert.equal(await runTool('read_console', { id: 'quiet' }, {}), '(2 earlier lines already read)\n(no new console output; the page has loaded; it has logged 1 error)');
   } finally {
     removeFrame('quiet');
-    globalThis.document = had;
+    Object.assign(globalThis, { document, window });
   }
 });

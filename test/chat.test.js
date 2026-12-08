@@ -1,65 +1,16 @@
-// Execute the actual app wiring without booting the DOM; only rendering and I/O are replaced.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
 import * as content from '../js/content.js';
-import * as compaction from '../js/compact.js';
-import * as items from '../js/items.js';
+import { GenerationLoopError } from '../js/api.js';
+import { app, node, reply } from './helpers/chat.js';
 import { assertWireHistory } from './helpers/history.js';
-import { runRecall } from '../js/recall.js';
-import { buildResponsesBody } from '../js/responses.js';
-import { fallbackFor } from '../js/fallbacks.js';
-import { chainRecovery, connectionLabel, capabilitiesFrom, effortLabel, GenerationLoopError } from '../js/api.js';
-globalThis.window ??= { addEventListener() {} };
-const tools = await import('../js/tools.js');
-const source = readFileSync(new URL('../js/main.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '').replace(/\ninit\(\);\s*$/, '');
-const reply = (extra = {}) => ({ content: 'done', reasoning: '', toolCalls: [], usage: { total_tokens: 700 }, finishReason: 'stop', stored: false, ...extra });
-const node = () => ({
-  hidden: false, dataset: {}, style: {}, children: [], listeners: {},
-  setAttribute() {}, querySelector: () => node(), focus() {},
-  addEventListener(type, handler) { this.listeners[type] = handler; },
-  classList: { contains: () => false, toggle() {} },
-  remove() { if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this); },
-  append(...children) { for (const child of children) { child.parent = this; this.children.push(child); } },
-  replaceChildren(...children) { this.children = []; this.append(...children); },
-});
-function app(responses = [], onTool = null, extra = {}) {
-  const requests = [], notices = [], executed = [], views = [], restored = [], frames = new Map();
-  const removeFrame = (id) => { frames.get(id)?.iframe.remove(); frames.delete(id); };
-  let compactionRuns = 0;
-  const context = vm.createContext({
-    ...content, ...compaction, ...items, ...tools, runRecall, buildResponsesBody, fallbackFor, chainRecovery, connectionLabel, capabilitiesFrom, effortLabel, GenerationLoopError,
-    compactHistory: (...args) => { compactionRuns++; return compaction.compactHistory(...args); },
-    document: { getElementById: node, createElement: node }, createPaneManager: () => ({ has: () => false, ids: () => [] }),
-    renderMarkdown() {}, mediaRow: () => node(),
-    createFrame: (id, html, options) => { removeFrame(id); const iframe = node(); frames.set(id, { iframe, html, options }); return iframe; },
-    getFrame: (id) => frames.get(id), removeFrame, structuredClone, AbortController, AbortSignal, performance,
-    setTimeout: (...args) => setTimeout(...args), clearTimeout: (id) => clearTimeout(id), // late-bound: mock timers apply
-    streamChat: async (req) => { requests.push(structuredClone(req.body)); const next = responses.shift(); if (next instanceof Error) throw next; return typeof next === 'function' ? await next(req) : next || reply(); },
-    runTool: async (name, args, ui) => { executed.push(name); if (onTool) await onTool(name, args, executed.length, ui); return name === 'recall' ? ui.recall(JSON.parse(args)) : 'ran'; },
-    notices, views, restored, node,
-    ...extra,
-  });
-  vm.runInContext(source + `
-    setBusy = () => {}; followScroll = () => {};
-    tray = { restore(parts) { restored.push(...parts); } };
-    notice = (text) => { notices.push(text); return { append() {} }; };
-    createAssistantView = () => {
-      const view = { extras: node(), waiting() {}, update() {}, remove() {}, finish(p) { this.text = p.content; }, thinkingMs() { return 0; }, addToolCall() { return { done() {} }; }, fail(e) { throw e; } };
-      views.push(view);
-      return view;
-    };
-    globalThis.app = { state, sendableHistory, adoptCompaction, buildRequest, runTurn, clearMedia, updateClearMedia, pushUser, stop, selectModel, renderModelPicker, renderModelNote, showWaiting, newSession, autosize, el };
-  `, context);
-  return { ...context.app, requests, notices, executed, views, restored, frames, get compactionRuns() { return compactionRuns; } };
-}
-test('user messages render finished Markdown and copy its original source', async () => {
+
+test('user messages render finished Markdown and copy its original source', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const rendered = [], copied = [];
   const a = app([], null, {
     renderMarkdown: (body, text, { final }) => rendered.push({ body, text, final }),
     navigator: { clipboard: { writeText: async (text) => copied.push(text) } },
-    setTimeout() {},
   });
   const text = '# Heading\n\nSome **bold** text';
   a.pushUser(text);
@@ -114,9 +65,8 @@ test('a draft stays outside the transcript through edits and appears only with t
   const a = app([
     withTool('inline', widget), withTool('edit', { id: widget.id, new: '<p>finished</p>' }), withTool('publish', widget),
     () => {
-      assert.equal(a.state.inline.size, 0);
+      assert.equal(a.inlineCount, 0);
       assert.equal(a.el.draftHost.children.length, 1);
-      assert.ok(a.views.every((v) => v.extras.children.length === 0));
       assert.equal(a.frames.get(widget.id).options.draft, true);
       return reply({ content: 'Here it is.' });
     },
@@ -127,12 +77,11 @@ test('a draft stays outside the transcript through edits and appears only with t
   a.pushUser('Make a widget');
   await a.runTurn();
   assert.deepEqual(pages, [[true, 'draft'], [true, 'draft'], [true, 'draft']]);
-  assert.equal(a.state.drafts.size, 0);
   assert.equal(a.el.draftHost.children.length, 0);
   assert.equal(a.frames.get(widget.id).html, '<p>finished</p>');
   assert.equal(a.frames.get(widget.id).options.draft, false);
   assert.equal(a.views.at(-1).text, 'Here it is.');
-  assert.equal(a.views.at(-1).extras.children[0], a.state.inline.get(widget.id).card);
+  assert.equal(a.views.at(-1).widgets[0], a.frames.get(widget.id).iframe.parent.parent);
 });
 
 test('unfinished replies and invalidated publications never show a draft', async () => {
@@ -149,11 +98,11 @@ test('unfinished replies and invalidated publications never show a draft', async
     ], draftTool);
     a.pushUser('Make a widget');
     await a.runTurn();
-    assert.equal(a.state.inline.size, 0, interruption);
-    assert.equal(a.state.drafts.has(widget.id), interruption !== 'close', interruption);
+    assert.equal(a.inlineCount, 0, interruption);
     assert.equal(a.frames.has(widget.id), interruption !== 'close', interruption);
+    if (interruption !== 'close') assert.equal(a.frames.get(widget.id).options.draft, true);
     await a.runTurn();
-    assert.equal(a.state.inline.size, 0, 'an unrelated later reply does not revive the publication');
+    assert.equal(a.inlineCount, 0, 'an unrelated later reply does not revive the publication');
   }
 });
 
@@ -211,7 +160,7 @@ test('successful tool rounds reset the loop streak and automatic recovery keeps 
     loopReply, loopReply, withTool('inline', widget), withTool('publish', widget),
     loopReply, loopReply,
     () => {
-      assert.equal(a.state.inline.size, 0, 'the draft is kept hidden until a complete reply');
+      assert.equal(a.inlineCount, 0, 'the draft is kept hidden until a complete reply');
       return reply();
     },
   ], draftTool);
@@ -219,7 +168,7 @@ test('successful tool rounds reset the loop streak and automatic recovery keeps 
   await a.runTurn();
   assert.equal(a.requests.length, 7);
   assert.deepEqual(a.executed, ['inline', 'publish']);
-  assert.equal(a.state.inline.size, 1);
+  assert.equal(a.inlineCount, 1);
 });
 
 test('manual Stop during a recovery attempt does not trigger another reply', async () => {
@@ -229,6 +178,32 @@ test('manual Stop during a recovery attempt does not trigger another reply', asy
   assert.equal(a.requests.length, 2);
   assert.equal(a.state.stopRequested, true);
   assert.equal(a.notices.length, 0);
+});
+
+test('Send now interrupts a stream, keeps the partial text, and sends the queued message', async () => {
+  const partial = reply({ content: 'Partial answer' });
+  const a = app([
+    ({ signal, onUpdate }) => new Promise((resolve, reject) => {
+      onUpdate(partial);
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }),
+    reply({ content: 'Follow-up answer' }),
+  ]);
+  a.state.conn = 'ok';
+  a.pushUser('Start the task');
+  const running = a.runTurn();
+  await a.submit('Change direction');
+  assert.equal(a.state.queue.length, 1);
+  assert.equal(a.requests.length, 1);
+  a.el.queue.querySelector('.ghost').listeners.click();
+  await running;
+
+  assert.equal(a.state.queue.length, 0);
+  assert.equal(a.requests.length, 2);
+  assert.equal(a.requests[1].input.at(-1).content[0].text, 'Change direction');
+  assert.ok(a.state.messages.some((m) => m.role === 'assistant' && m.content === partial.content));
+  assert.equal(a.views.at(-1).text, 'Follow-up answer');
+  assert.equal(a.el.prompt.value, '', 'an interrupt does not restore the queue to the composer');
 });
 
 test('sendable history only grows between frozen compactions', () => {
@@ -452,7 +427,9 @@ test('a tool-history error after compaction is surfaced without disabling previo
   a.state.conn = 'ok';
   a.state.cfg.system = 'Keep my custom instructions.';
   a.renderModelPicker();
-  await assert.rejects(a.runTurn(), (e) => e === error);
+  await a.runTurn();
+  assert.equal(a.views.at(-1).text, error.message);
+  assert.ok(a.views.at(-1).root.classList.contains('error'));
   assert.deepEqual(a.executed, ['kv']);
   assert.ok(a.state.compaction);
   assert.equal(a.requests.length, 2, 'no silent retry without tools');
@@ -463,6 +440,11 @@ test('a tool-history error after compaction is surfaced without disabling previo
   assert.ok(a.requests[1].tools.some((t) => t.name === 'recall'));
   assert.equal(a.state.toolsSupported, true);
   assert.equal(a.el.toolStatus.textContent, 'Enabled');
+
+  a.views.at(-1).root.querySelector('.ghost').listeners.click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(a.requests.length, 3, 'the Retry button starts a fresh attempt');
+  assert.equal(a.views.at(-1).text, 'done');
 });
 test('manual compaction in a partially completed multi-call batch keeps all pairs live', async () => {
   const calls = ['a', 'b'].map((id) => ({ id, type: 'function', function: { name: 'kv', arguments: '{}' } }));
@@ -535,6 +517,36 @@ function withModels(a) {
   a.state.effort = 'medium';
   return a;
 }
+test('mount queues messages during discovery and sends them with the selected model and capabilities', async () => {
+  const models = Promise.withResolvers();
+  const props = Promise.withResolvers();
+  const a = app([], null, {
+    mount: true,
+    listModels: () => models.promise,
+    fetchProps: () => props.promise,
+    fetchStatus: async () => null,
+  });
+  const connecting = a.mount();
+  await a.submit('While connecting');
+  assert.equal(a.state.queue.length, 1);
+  assert.equal(a.requests.length, 0);
+  models.resolve([MODELS[1]]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(a.requests.length, 0, 'the queued message still waits for capabilities');
+
+  props.resolve(null);
+  await connecting;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(a.state.queue.length, 0);
+  assert.equal(a.requests[0].model, 'b');
+  assert.equal(a.requests[0].input[0].content[0].text, 'While connecting');
+  assert.ok(!a.requests[0].tools.some((tool) => tool.name === 'screenshot'));
+
+  await a.submit('Now connected');
+  assert.equal(a.requests.length, 2, 'an idle connected composer sends without queueing');
+  assert.equal(a.requests[1].input.at(-1).content[0].text, 'Now connected');
+});
+
 test('the chosen model and effort go out with every request, in either dialect', () => {
   const a = withModels(app()); a.state.messages = [{ role: 'user', content: 'hi' }];
   let body = a.buildRequest().body;
@@ -616,23 +628,28 @@ test('a waiting request says what it waits on: a switch, then the load and the p
   t.mock.timers.tick(5000); await flush();
   assert.equal(polls, 3, 'first output before the first poll: never polled');
 });
-test('New Session starts over on the same connection, model and learned limits', () => {
+test('New Session starts over on the same connection, model and learned limits', async () => {
   let cleared = 0, reset = 0, clearedWeb = 0;
-  const a = withModels(app([], null, {
-    createPaneManager: () => ({ clear() { cleared++; }, count: 0 }),
+  const a = withModels(app([withTool('inline', widget), reply()], (name, args, n, ui) => {
+    ui.drafts.render(widget);
+    ui.mountInline({ ...widget, id: 'live' });
+  }, {
+    createPaneManager: () => ({ has: () => false, clear() { cleared++; }, count: 0 }),
     resetFrames: () => { reset++; },
     clearWebSnapshots: () => { clearedWeb++; },
   }));
-  a.state.messages = [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'yo' }];
+  a.pushUser('hi');
+  await a.runTurn();
+  assert.equal(a.frames.size, 2);
+  assert.equal(a.inlineCount, 1);
   a.adoptCompaction('quiet');
   a.state.chainHead = { id: 'resp_1', sent: 2, held: 10 };
   a.state.context.used = 500; a.state.context.max = 8000;
   a.state.toolImages = false;
   a.state.modelsUsed.add('a');
-  a.state.inline.set('w', {}); a.state.mirrors.set('w', 'w-pane'); a.state.drafts.set('draft', {});
   a.newSession();
   assert.deepEqual([a.state.messages.length, a.state.compaction, a.state.chainHead, a.state.context.used], [0, null, null, null]);
-  assert.deepEqual([a.state.modelsUsed.size, a.state.inline.size, a.state.mirrors.size, a.state.drafts.size], [0, 0, 0, 0]);
+  assert.deepEqual([a.state.modelsUsed.size, a.frames.size, a.inlineCount, a.el.draftHost.children.length], [0, 0, 0, 0]);
   assert.deepEqual([cleared, reset, clearedWeb], [1, 1, 1]);
   assert.deepEqual([a.state.cfg.model, a.state.effort, a.state.context.max, a.state.toolImages], ['a', 'medium', 8000, false]);
   a.state.busy = true; a.state.messages = [{ role: 'user', content: 'hi' }];

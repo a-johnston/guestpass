@@ -20,7 +20,7 @@ const frames = new Map();
 const pendingPatches = new Map();
 let patchSeq = 0;
 
-window.addEventListener('message', (e) => {
+function receiveFrameMessage(e) {
   const m = e.data;
   if (!m || m.__guestpass !== 1) return;
   for (const f of frames.values()) {
@@ -49,7 +49,7 @@ window.addEventListener('message', (e) => {
     }
     return;
   }
-});
+}
 
 function post(f, msg) {
   try { f.iframe.contentWindow?.postMessage({ ...msg, __guestpass: 1 }, '*'); } catch {}
@@ -76,6 +76,8 @@ export function readKv() {
 
 /** Creates (or replaces) the frame for `id`. The caller attaches the iframe to the DOM. */
 export function createFrame(id, html, { onResize, title, draft = false } = {}) {
+  // Attach on first use rather than at import time. Browsers deduplicate this listener.
+  window.addEventListener('message', receiveFrameMessage);
   removeFrame(id);
   const iframe = document.createElement('iframe');
   // A hidden draft still runs scripts, but shouldn't open dialogs, downloads, or new windows.

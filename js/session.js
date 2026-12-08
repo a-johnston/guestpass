@@ -55,6 +55,12 @@ export function formatSeconds(s) {
   return `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
+export function formatTokens(n) {
+  if (n < 1000) return String(n);
+  if (n < 100000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `${Math.round(n / 1000)}k`;
+}
+
 function toolCallBlock(call, result) {
   const name = call.function?.name || 'tool';
   const raw = call.function?.arguments ?? '';
